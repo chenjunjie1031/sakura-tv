@@ -1,0 +1,78 @@
+# Codemagic CI/CD 配置 - 樱花TV (SakuraTV) iOS 未签名 IPA 构建
+# 支持两种仓库结构：
+#   1) 推送整个「樱花TV」根目录（自动切入 sakura_flutter 子目录）
+#   2) 仅推送 sakura_flutter 单独仓库（直接构建当前目录）
+# 输出产物：build/ios/ipa/SakuraTV-unsigned.ipa（可直接用于 TrollStore / AltStore / SideStore / Sideloadly / ESign / 爱思助手 / 个人证书自签）
+
+workflows:
+  ios-unsigned-ipa:
+    name: SakuraTV iOS Unsigned IPA (Self-Sign Ready)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      vars:
+        APP_OUTPUT_NAME: "SakuraTV-unsigned.ipa"
+    scripts:
+      - name: Locate Flutter project directory
+        script: |
+          set -euo pipefail
+          if [ -f "sakura_flutter/pubspec.yaml" ]; then
+            echo "FLUTTER_DIR=$CM_BUILD_DIR/sakura_flutter" >> "$CM_ENV"
+          elif [ -f "pubspec.yaml" ]; then
+            echo "FLUTTER_DIR=$CM_BUILD_DIR" >> "$CM_ENV"
+          else
+            echo "Error: pubspec.yaml not found in repository root or sakura_flutter/"
+            exit 1
+          fi
+
+      - name: Get Flutter packages & generate iOS config
+        script: |
+          set -euo pipefail
+          cd "$FLUTTER_DIR"
+          flutter --version
+          flutter precache --ios
+          flutter pub get
+          flutter build ios --config-only --release --no-codesign
+
+      - name: Install CocoaPods dependencies
+        script: |
+          set -euo pipefail
+          cd "$FLUTTER_DIR/ios"
+          pod install --repo-update
+
+      - name: Build unsigned iOS Release Runner.app
+        script: |
+          set -euo pipefail
+          cd "$FLUTTER_DIR"
+          flutter build ios --release --no-codesign
+          test -d "build/ios/iphoneos/Runner.app"
+
+      - name: Package unsigned IPA (preserve symlinks & frameworks)
+        script: |
+          set -euo pipefail
+          cd "$FLUTTER_DIR"
+          IPA_WORK_DIR="$FLUTTER_DIR/build/ios/ipa"
+          rm -rf "$IPA_WORK_DIR"
+          mkdir -p "$IPA_WORK_DIR/Payload"
+          # 使用 macOS 原生 ditto 拷贝 .app，完整保留 Framework 符号链接与可执行权限
+          ditto "$FLUTTER_DIR/build/ios/iphoneos/Runner.app" "$IPA_WORK_DIR/Payload/Runner.app"
+
+          # 校验核心组件与图标是否完整打包
+          ls -la "$IPA_WORK_DIR/Payload/Runner.app"
+          ls -la "$IPA_WORK_DIR/Payload/Runner.app/Frameworks"
+
+          # -y 保留符号链接，确保重签工具（AltStore / Sideloadly / ESign / TrollStore）正常解析
+          cd "$IPA_WORK_DIR"
+          zip -r -y -9 "$APP_OUTPUT_NAME" Payload
+          rm -rf Payload
+
+          ls -lh "$IPA_WORK_DIR/$APP_OUTPUT_NAME"
+          shasum -a 256 "$IPA_WORK_DIR/$APP_OUTPUT_NAME"
+
+    artifacts:
+      - sakura_flutter/build/ios/ipa/*.ipa
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log

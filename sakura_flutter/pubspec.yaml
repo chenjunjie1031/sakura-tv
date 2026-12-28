@@ -1,0 +1,30 @@
+name: sakura_tv
+description: 樱花TV - 跨平台番剧播放器（Android / iOS / Windows 三端适配，内置 60 帧插帧与 Anime4K 超分）
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.6.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  crypto: ^3.0.6
+  html: ^0.15.5
+  path_provider: ^2.1.5
+  cached_network_image: ^3.4.1
+  media_kit: ^1.1.11
+  media_kit_video: ^1.2.5
+  media_kit_libs_video: ^1.0.5
+  window_manager: ^0.4.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/shaders/

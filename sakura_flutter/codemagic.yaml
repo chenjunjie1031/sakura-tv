@@ -1,0 +1,57 @@
+# Codemagic CI/CD 配置 - 樱花TV (SakuraTV) iOS 未签名 IPA 构建
+# 当 sakura_flutter 作为独立 Git 仓库推送到 Codemagic 时自动生效
+# 输出产物：build/ios/ipa/SakuraTV-unsigned.ipa（可直接用于自签安装）
+
+workflows:
+  ios-unsigned-ipa:
+    name: SakuraTV iOS Unsigned IPA (Self-Sign Ready)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      vars:
+        APP_OUTPUT_NAME: "SakuraTV-unsigned.ipa"
+    scripts:
+      - name: Get Flutter packages & generate iOS config
+        script: |
+          set -euo pipefail
+          flutter --version
+          flutter precache --ios
+          flutter pub get
+          flutter build ios --config-only --release --no-codesign
+
+      - name: Install CocoaPods dependencies
+        script: |
+          set -euo pipefail
+          cd ios
+          pod install --repo-update
+
+      - name: Build unsigned iOS Release Runner.app
+        script: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign
+          test -d "build/ios/iphoneos/Runner.app"
+
+      - name: Package unsigned IPA (preserve symlinks & frameworks)
+        script: |
+          set -euo pipefail
+          IPA_WORK_DIR="$CM_BUILD_DIR/build/ios/ipa"
+          rm -rf "$IPA_WORK_DIR"
+          mkdir -p "$IPA_WORK_DIR/Payload"
+          ditto "$CM_BUILD_DIR/build/ios/iphoneos/Runner.app" "$IPA_WORK_DIR/Payload/Runner.app"
+
+          ls -la "$IPA_WORK_DIR/Payload/Runner.app"
+          ls -la "$IPA_WORK_DIR/Payload/Runner.app/Frameworks"
+
+          cd "$IPA_WORK_DIR"
+          zip -r -y -9 "$APP_OUTPUT_NAME" Payload
+          rm -rf Payload
+
+          ls -lh "$IPA_WORK_DIR/$APP_OUTPUT_NAME"
+          shasum -a 256 "$IPA_WORK_DIR/$APP_OUTPUT_NAME"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
