@@ -340,6 +340,11 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
         }
       }),
       s.volume.listen((v) => _volume = v),
+      s.rate.listen((r) {
+        if (mounted && !_isLongPress2x && (r - _speed).abs() > 0.01) {
+          setState(() => _speed = r);
+        }
+      }),
     ]);
     _resetAutoHide();
   }
@@ -633,11 +638,17 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         }
                       },
                       onLongPressStart: (_) {
-                        if (_isLocked || !_isPlaying) return;
+                        // 桌面端鼠标长按不触发 2.0x，避免拖动/选中误触导致倍速锁死
+                        if (isDesktopPlatform || _isLocked || !_isPlaying) return;
                         setState(() => _isLongPress2x = true);
                         widget.player.setRate(2.0);
                       },
                       onLongPressEnd: (_) {
+                        if (!_isLongPress2x) return;
+                        setState(() => _isLongPress2x = false);
+                        widget.player.setRate(_speed);
+                      },
+                      onLongPressCancel: () {
                         if (!_isLongPress2x) return;
                         setState(() => _isLongPress2x = false);
                         widget.player.setRate(_speed);
@@ -1549,7 +1560,15 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   }
 }
 
-/// 辅助函数：将硬解、秒播缓存、秒跳 Seek、60 帧插帧与 Anime4K 着色器写入 libmpv
+/// 辅助函数：将硬解、秒播缓存、秒跳 Seek、三端安全 60 帧插帧与 Anime4K 着色器写入 libmpv
+///
+/// 关键平台差异（防止高刷屏 2x 加速）：
+/// - Windows / iOS 在 media_kit 中使用 vo=libmpv 无 VSync 离屏纹理渲染，必须严格保持
+///   video-sync=audio 且绝不设置 override-display-fps（否则 120/240Hz 屏会被 display-resample
+///   重采样拉成 2 倍速）。60 帧平滑插帧改由 FFmpeg SIMD 滤镜 lavfi=[framerate=fps=60] 在音频时钟
+///   下按 PTS 生成过渡帧，物理上 100% 锁定 1.0x 原速。
+/// - Android 使用原生 SurfaceView (vo=gpu)，开启 60 帧插帧时使用 video-sync=display-vdrop
+///   （永不改动音频播放速度）+ GPU interpolation + tscale。
 Future<void> applyMpvEnhancements(
   Player player, {
   required bool interpolationEnabled,
@@ -1559,8 +1578,11 @@ Future<void> applyMpvEnhancements(
   final platform = player.platform;
   if (platform is! NativePlayer) return;
   try {
-    // 1) 硬解策略：无 GLSL 时原生零拷贝硬解，开启 Anime4K 时切 auto-copy-safe 保障跨平台兼容
-    await platform.setProperty('hwdec', anime4kMode == Anime4kMode.off ? 'auto-safe' : 'auto-copy-safe');
+    final isOffscreenVo = Platform.isWindows || Platform.isIOS || Platform.isMacOS || Platform.isLinux;
+    final needsCopyHwdec = anime4kMode != Anime4kMode.off || (isOffscreenVo && interpolationEnabled);
+
+    // 1) 智能硬解策略
+    await platform.setProperty('hwdec', needsCopyHwdec ? 'auto-copy-safe' : 'auto-safe');
 
     // 2) 秒播、抗卡顿大缓冲与零延迟关键帧 Seek
     await platform.setProperty('tls-verify', 'no');
@@ -1576,15 +1598,31 @@ Future<void> applyMpvEnhancements(
     await platform.setProperty('vd-lavc-fast', 'yes');
     await platform.setProperty('vd-lavc-threads', '0');
 
-    // 3) 60fps 实时平滑插帧
-    await platform.setProperty('override-display-fps', '60');
-    if (interpolationEnabled) {
-      await platform.setProperty('video-sync', 'display-resample');
-      await platform.setProperty('interpolation', 'yes');
-      await platform.setProperty('tscale', interpolationMode.tscale);
-    } else {
+    // 3) 60fps 实时平滑插帧（分平台防加速架构）
+    if (isOffscreenVo) {
+      // Windows / iOS: 严守 audio 时钟永不加速，使用 FFmpeg SIMD framerate 滤镜平滑插帧至 60fps
       await platform.setProperty('interpolation', 'no');
       await platform.setProperty('video-sync', 'audio');
+      await platform.setProperty('video-timing-offset', '0');
+      if (interpolationEnabled) {
+        final vf = interpolationMode == InterpolationMode.oversample
+            ? 'lavfi=[framerate=fps=60:interp_start=64:interp_end=192:scene=12]'
+            : 'lavfi=[framerate=fps=60:interp_start=0:interp_end=255:scene=12]';
+        await platform.setProperty('vf', vf);
+      } else {
+        await platform.setProperty('vf', '');
+      }
+    } else {
+      // Android SurfaceView: 使用 display-vdrop（绝不重采样加速音频）+ GPU interpolation
+      await platform.setProperty('vf', '');
+      if (interpolationEnabled) {
+        await platform.setProperty('video-sync', 'display-vdrop');
+        await platform.setProperty('interpolation', 'yes');
+        await platform.setProperty('tscale', interpolationMode.tscale);
+      } else {
+        await platform.setProperty('interpolation', 'no');
+        await platform.setProperty('video-sync', 'audio');
+      }
     }
 
     // 4) Anime4K GLSL 实时超分着色器链
