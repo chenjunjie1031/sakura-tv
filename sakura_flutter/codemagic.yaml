@@ -41,6 +41,7 @@ workflows:
           rm -rf "$IPA_WORK_DIR"
           mkdir -p "$IPA_WORK_DIR/Payload"
           ditto "$CM_BUILD_DIR/build/ios/iphoneos/Runner.app" "$IPA_WORK_DIR/Payload/Runner.app"
+          rm -rf "$IPA_WORK_DIR/Payload/Runner.app/_CodeSignature"
 
           ls -la "$IPA_WORK_DIR/Payload/Runner.app"
           ls -la "$IPA_WORK_DIR/Payload/Runner.app/Frameworks"

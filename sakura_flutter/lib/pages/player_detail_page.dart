@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -51,35 +52,48 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
   int _currentSourceIdx = 0;
   bool _isFullscreen = false;
 
-  // 默认开启 60 帧平滑插帧 + 轻量 Anime4K 实时超分
-  bool _interpolationEnabled = true;
+  // Windows/Android 默认开启 60 帧平滑插帧 + 轻量 Anime4K；
+  // iOS 默认走 VideoToolbox 原生硬解直通，规避 OpenGL ES 着色器与精简 libmpv 滤镜兼容问题
+  late bool _interpolationEnabled;
   InterpolationMode _interpolationMode = InterpolationMode.oversample;
-  Anime4kMode _anime4kMode = Anime4kMode.fastA;
+  late Anime4kMode _anime4kMode;
   double _sourceFps = 0.0;
 
-  // 代际号、看门狗与首帧精准续播位置，彻底杜绝切源错乱或丢 Seek
+  // 代际号、看门狗、初始化屏障、直连兜底与首帧精准续播位置
   int _loadGen = 0;
   bool _currentFileReady = false;
+  bool _currentSourceUsingProxy = true;
+  String _lastMpvError = '';
   Duration? _pendingResumePos;
   Timer? _loadWatchdog;
+  late final Future<void> _playerInitFuture;
 
   @override
   void initState() {
     super.initState();
     _currentEpisodeId = widget.initialEpisodeId;
+    _interpolationEnabled = !Platform.isIOS;
+    _anime4kMode = Platform.isIOS ? Anime4kMode.off : Anime4kMode.fastA;
     _player = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 48 * 1024 * 1024,
+      configuration: PlayerConfiguration(
+        bufferSize: Platform.isIOS ? 32 * 1024 * 1024 : 48 * 1024 * 1024,
       ),
     );
     _videoController = VideoController(_player);
 
-    _initPlayerConfigAndListeners();
+    _playerInitFuture = _initPlayerConfigAndListeners();
     _reloadAll();
   }
 
   Future<void> _initPlayerConfigAndListeners() async {
-    await Anime4kShaders.ensureExtracted();
+    // 等待 NativeVideoController（尤其是 iOS TextureHW EAGLContext）完全注册后再配置与喂流
+    try {
+      await _videoController.platform.future.timeout(const Duration(seconds: 6));
+    } catch (_) {}
+
+    if (!Platform.isIOS) {
+      await Anime4kShaders.ensureExtracted();
+    }
     await applyMpvEnhancements(
       _player,
       interpolationEnabled: _interpolationEnabled,
@@ -142,9 +156,26 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
       }
     }));
 
+    // 仅针对真正的断流/打不开错误触发切源，忽略 vd 硬解降级、ad 重采样、可选滤镜等非致命日志
     _subs.add(_player.stream.error.listen((err) {
-      if (!mounted || err.isEmpty || _currentFileReady) return;
-      _handleCurrentSourceFailed('STREAM_ERR');
+      if (!mounted || err.isEmpty) return;
+      _lastMpvError = err;
+      if (_currentFileReady) return;
+      final lower = err.toLowerCase();
+      final isFatalOpenError = lower.contains('failed to open') ||
+          lower.contains('failed to recognize') ||
+          lower.contains('error loading') ||
+          lower.contains('no video or audio') ||
+          lower.contains('tcp:') ||
+          lower.contains('http error') ||
+          lower.contains('connection refused') ||
+          lower.contains('timed out') ||
+          lower.contains('403 forbidden') ||
+          lower.contains('404 not found') ||
+          lower.contains('502 bad gateway');
+      if (isFatalOpenError) {
+        _handleCurrentSourceFailed(err);
+      }
     }));
   }
 
@@ -235,10 +266,16 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     }
   }
 
-  Future<void> _playSourceAt(ResolvedEpisodePlay resolved, int idx, {required bool preservePosition}) async {
+  Future<void> _playSourceAt(
+    ResolvedEpisodePlay resolved,
+    int idx, {
+    required bool preservePosition,
+    bool useProxy = true,
+  }) async {
     if (idx < 0 || idx >= resolved.sources.length) {
+      final errDetail = _lastMpvError.isNotEmpty ? ' ($_lastMpvError)' : '';
       setState(() {
-        _playFailedBanner = '当前集数全部线路加载失败，请点击刷新重试';
+        _playFailedBanner = '当前集数全部线路加载失败$errDetail，请点击刷新重试';
         _playStatusMsg = '';
       });
       return;
@@ -246,6 +283,8 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     final gen = ++_loadGen;
     _loadWatchdog?.cancel();
     _pendingResumePos = preservePosition ? _player.state.position : null;
+    _currentSourceUsingProxy = useProxy;
+    _lastMpvError = '';
     final src = resolved.sources[idx];
     LocalHlsProxy.instance.clearPrefetch();
 
@@ -253,31 +292,55 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
       _currentSourceIdx = idx;
       _currentFileReady = false;
       _playFailedBanner = null;
-      _playStatusMsg = '正在缓冲 ${resolved.episodeName} · 线路${idx + 1}';
+      _playStatusMsg = useProxy
+          ? '正在缓冲 ${resolved.episodeName} · 线路${idx + 1}'
+          : '正在直连 ${resolved.episodeName} · 线路${idx + 1}';
     });
 
-    final proxiedUrl = await LocalHlsProxy.instance.wrapUrl(src.url);
+    // 确保底层 VideoController / TextureHW 已就绪，防止 iOS 竞态黑屏
+    await _playerInitFuture;
+    if (!mounted || gen != _loadGen) return;
+
+    String playUrl = src.url;
+    if (useProxy) {
+      try {
+        playUrl = await LocalHlsProxy.instance.wrapUrl(src.url);
+      } catch (_) {
+        _currentSourceUsingProxy = false;
+        playUrl = src.url;
+      }
+    }
     if (!mounted || gen != _loadGen) return;
 
     _loadWatchdog = Timer(const Duration(seconds: 12), () {
       if (mounted && gen == _loadGen && !_currentFileReady) {
-        _handleCurrentSourceFailed('TIMEOUT');
+        _handleCurrentSourceFailed(_lastMpvError.isNotEmpty ? _lastMpvError : 'TIMEOUT');
       }
     });
 
-    await _player.open(Media(proxiedUrl), play: true);
+    final media = _currentSourceUsingProxy
+        ? Media(playUrl)
+        : Media(playUrl, httpHeaders: const {'User-Agent': SiteConstants.userAgent});
+    await _player.open(media, play: true);
   }
 
   void _handleCurrentSourceFailed(String reason) {
     final p = _playState;
     if (p == null) return;
+    // 若本地回环代理在 iOS/特殊网络下异常，先对当前线路自动尝试一次直连兜底
+    if (_currentSourceUsingProxy && _currentSourceIdx < p.sources.length) {
+      setState(() => _playStatusMsg = '线路${_currentSourceIdx + 1}切换直连模式重试...');
+      _playSourceAt(p, _currentSourceIdx, preservePosition: true, useProxy: false);
+      return;
+    }
     final nextIdx = _currentSourceIdx + 1;
     if (nextIdx < p.sources.length) {
       setState(() => _playStatusMsg = '当前线路不可用，自动切至线路${nextIdx + 1}...');
-      _playSourceAt(p, nextIdx, preservePosition: true);
+      _playSourceAt(p, nextIdx, preservePosition: true, useProxy: true);
     } else {
+      final shortErr = reason.length > 72 ? '${reason.substring(0, 72)}...' : reason;
       setState(() {
-        _playFailedBanner = '全部 ${p.sources.length} 条线路加载失败 ($reason)，请点刷新重试';
+        _playFailedBanner = '全部 ${p.sources.length} 条线路加载失败 ($shortErr)，请点刷新重试';
         _playStatusMsg = '';
       });
     }

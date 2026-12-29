@@ -59,6 +59,8 @@ workflows:
           mkdir -p "$IPA_WORK_DIR/Payload"
           # 使用 macOS 原生 ditto 拷贝 .app，完整保留 Framework 符号链接与可执行权限
           ditto "$FLUTTER_DIR/build/ios/iphoneos/Runner.app" "$IPA_WORK_DIR/Payload/Runner.app"
+          # 清理任何残留签名目录，确保未签名 IPA 可被各类自签工具干净重签
+          rm -rf "$IPA_WORK_DIR/Payload/Runner.app/_CodeSignature"
 
           # 校验核心组件与图标是否完整打包
           ls -la "$IPA_WORK_DIR/Payload/Runner.app"

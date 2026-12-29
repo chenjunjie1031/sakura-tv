@@ -1361,88 +1361,107 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // 60帧平滑插帧卡片
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0x18FFFFFF),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text('60 帧平滑插帧 (GPU)', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    widget.sourceFps > 1
-                                        ? '源视频 ${widget.sourceFps.toStringAsFixed(1)}fps -> 实时渲染 ${widget.interpolationEnabled ? '60' : widget.sourceFps.toStringAsFixed(1)}fps'
-                                        : '实时时间轴帧插值，消除 24fps 顿挫',
-                                    style: TextStyle(
-                                      color: widget.interpolationEnabled ? SakuraColors.pink : SakuraColors.textSecondary,
-                                      fontSize: 11,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            Switch(
-                              value: widget.interpolationEnabled,
-                              activeThumbColor: Colors.white,
-                              activeTrackColor: SakuraColors.pink,
-                              onChanged: (v) {
-                                widget.onChangeInterpolation(v, widget.interpolationMode);
-                                onRefreshPanel();
-                              },
-                            ),
-                          ],
-                        ),
-                        if (widget.interpolationEnabled) ...[
-                          const SizedBox(height: 8),
+                  // 60帧平滑插帧卡片（iOS 走原生 VideoToolbox 直通，默认不注入 lavfi 防精简 libmpv 报错）
+                  if (!Platform.isIOS) ...[
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0x18FFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Row(
-                            children: InterpolationMode.values.map((m) {
-                              final on = m == widget.interpolationMode;
-                              return Expanded(
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 3),
-                                  child: GestureDetector(
-                                    onTap: () {
-                                      widget.onChangeInterpolation(true, m);
-                                      onRefreshPanel();
-                                    },
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(vertical: 8),
-                                      alignment: Alignment.center,
-                                      decoration: BoxDecoration(
-                                        color: on ? SakuraColors.pinkSoft : const Color(0x1AFFFFFF),
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: Border.all(color: on ? SakuraColors.pink : Colors.transparent),
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('60 帧平滑插帧 (GPU)', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      widget.sourceFps > 1
+                                          ? '源视频 ${widget.sourceFps.toStringAsFixed(1)}fps -> 实时渲染 ${widget.interpolationEnabled ? '60' : widget.sourceFps.toStringAsFixed(1)}fps'
+                                          : '实时时间轴帧插值，消除 24fps 顿挫',
+                                      style: TextStyle(
+                                        color: widget.interpolationEnabled ? SakuraColors.pink : SakuraColors.textSecondary,
+                                        fontSize: 11,
                                       ),
-                                      child: Text(
-                                        m.label,
-                                        style: TextStyle(
-                                          color: on ? SakuraColors.pink : Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: on ? FontWeight.bold : FontWeight.normal,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Switch(
+                                value: widget.interpolationEnabled,
+                                activeThumbColor: Colors.white,
+                                activeTrackColor: SakuraColors.pink,
+                                onChanged: (v) {
+                                  widget.onChangeInterpolation(v, widget.interpolationMode);
+                                  onRefreshPanel();
+                                },
+                              ),
+                            ],
+                          ),
+                          if (widget.interpolationEnabled) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: InterpolationMode.values.map((m) {
+                                final on = m == widget.interpolationMode;
+                                return Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 3),
+                                    child: GestureDetector(
+                                      onTap: () {
+                                        widget.onChangeInterpolation(true, m);
+                                        onRefreshPanel();
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(vertical: 8),
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: on ? SakuraColors.pinkSoft : const Color(0x1AFFFFFF),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: on ? SakuraColors.pink : Colors.transparent),
+                                        ),
+                                        child: Text(
+                                          m.label,
+                                          style: TextStyle(
+                                            color: on ? SakuraColors.pink : Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: on ? FontWeight.bold : FontWeight.normal,
+                                          ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              );
-                            }).toList(),
-                          ),
+                                );
+                              }).toList(),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
+                    const SizedBox(height: 12),
+                  ] else ...[
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0x18FFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('iOS VideoToolbox 原生硬解已开启', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+                          SizedBox(height: 3),
+                          Text('当前使用 Apple 零拷贝硬解直通与音频主时钟同步，保障流畅播放与低发热。', style: TextStyle(color: SakuraColors.textSecondary, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   // Anime4K GLSL 实时超分卡片
                   Container(
                     padding: const EdgeInsets.all(12),
@@ -1562,13 +1581,13 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
 
 /// 辅助函数：将硬解、秒播缓存、秒跳 Seek、三端安全 60 帧插帧与 Anime4K 着色器写入 libmpv
 ///
-/// 关键平台差异（防止高刷屏 2x 加速）：
-/// - Windows / iOS 在 media_kit 中使用 vo=libmpv 无 VSync 离屏纹理渲染，必须严格保持
-///   video-sync=audio 且绝不设置 override-display-fps（否则 120/240Hz 屏会被 display-resample
-///   重采样拉成 2 倍速）。60 帧平滑插帧改由 FFmpeg SIMD 滤镜 lavfi=[framerate=fps=60] 在音频时钟
-///   下按 PTS 生成过渡帧，物理上 100% 锁定 1.0x 原速。
-/// - Android 使用原生 SurfaceView (vo=gpu)，开启 60 帧插帧时使用 video-sync=display-vdrop
-///   （永不改动音频播放速度）+ GPU interpolation + tscale。
+/// 关键平台差异：
+/// - iOS: media_kit_libs_ios_video 使用精简 libmpv + OpenGL ES 3.0 (TextureHW.swift)，
+///   必须保留原生 hwdec=auto (VideoToolbox)、严守 video-sync=audio 且不下发 lavfi 滤镜，
+///   默认关闭桌面级 Anime4K CNN GLSL，避免 OpenGL ES 着色器编译报错或误触发 cplayer error 断流。
+/// - Windows: 使用 vo=libmpv 离屏渲染，严守 video-sync=audio（防止高刷屏 2x 加速），
+///   60 帧插帧走内置 FFmpeg SIMD 滤镜 lavfi=[framerate=fps=60]。
+/// - Android: 使用原生 SurfaceView (vo=gpu)，60 帧插帧走 video-sync=display-vdrop（不改变音频速度）+ GPU interpolation。
 Future<void> applyMpvEnhancements(
   Player player, {
   required bool interpolationEnabled,
@@ -1577,56 +1596,80 @@ Future<void> applyMpvEnhancements(
 }) async {
   final platform = player.platform;
   if (platform is! NativePlayer) return;
-  try {
-    final isOffscreenVo = Platform.isWindows || Platform.isIOS || Platform.isMacOS || Platform.isLinux;
-    final needsCopyHwdec = anime4kMode != Anime4kMode.off || (isOffscreenVo && interpolationEnabled);
 
-    // 1) 智能硬解策略
-    await platform.setProperty('hwdec', needsCopyHwdec ? 'auto-copy-safe' : 'auto-safe');
+  Future<void> safeSet(String k, String v) async {
+    try {
+      await platform.setProperty(k, v);
+    } catch (_) {}
+  }
 
-    // 2) 秒播、抗卡顿大缓冲与零延迟关键帧 Seek
-    await platform.setProperty('tls-verify', 'no');
-    await platform.setProperty('cache', 'yes');
-    await platform.setProperty('cache-pause-initial', 'no');
-    await platform.setProperty('demuxer-max-bytes', '48MiB');
-    await platform.setProperty('demuxer-max-back-bytes', '24MiB');
-    await platform.setProperty('demuxer-readahead-secs', '30');
-    await platform.setProperty('network-timeout', '15');
-    await platform.setProperty('hls-bitrate', 'max');
-    await platform.setProperty('hr-seek', 'no');
-    await platform.setProperty('framedrop', 'vo');
-    await platform.setProperty('vd-lavc-fast', 'yes');
-    await platform.setProperty('vd-lavc-threads', '0');
-
-    // 3) 60fps 实时平滑插帧（分平台防加速架构）
-    if (isOffscreenVo) {
-      // Windows / iOS: 严守 audio 时钟永不加速，使用 FFmpeg SIMD framerate 滤镜平滑插帧至 60fps
-      await platform.setProperty('interpolation', 'no');
-      await platform.setProperty('video-sync', 'audio');
-      await platform.setProperty('video-timing-offset', '0');
-      if (interpolationEnabled) {
-        final vf = interpolationMode == InterpolationMode.oversample
-            ? 'lavfi=[framerate=fps=60:interp_start=64:interp_end=192:scene=12]'
-            : 'lavfi=[framerate=fps=60:interp_start=0:interp_end=255:scene=12]';
-        await platform.setProperty('vf', vf);
-      } else {
-        await platform.setProperty('vf', '');
-      }
+  // 1) iOS 独立纯净安全管线（不破坏 NativeVideoController 的 VideoToolbox / EAGLContext）
+  if (Platform.isIOS) {
+    await safeSet('tls-verify', 'no');
+    await safeSet('cache', 'yes');
+    await safeSet('cache-pause-initial', 'no');
+    await safeSet('demuxer-max-bytes', '32MiB');
+    await safeSet('demuxer-max-back-bytes', '16MiB');
+    await safeSet('demuxer-readahead-secs', '25');
+    await safeSet('network-timeout', '15');
+    await safeSet('hls-bitrate', 'max');
+    await safeSet('hr-seek', 'no');
+    await safeSet('framedrop', 'vo');
+    await safeSet('video-sync', 'audio');
+    await safeSet('video-timing-offset', '0');
+    await safeSet('interpolation', 'no');
+    await safeSet('vf', '');
+    if (anime4kMode == Anime4kMode.off) {
+      await safeSet('glsl-shaders', '');
     } else {
-      // Android SurfaceView: 使用 display-vdrop（绝不重采样加速音频）+ GPU interpolation
-      await platform.setProperty('vf', '');
-      if (interpolationEnabled) {
-        await platform.setProperty('video-sync', 'display-vdrop');
-        await platform.setProperty('interpolation', 'yes');
-        await platform.setProperty('tscale', interpolationMode.tscale);
-      } else {
-        await platform.setProperty('interpolation', 'no');
-        await platform.setProperty('video-sync', 'audio');
-      }
+      final chain = await Anime4kShaders.buildShaderChain(anime4kMode);
+      await safeSet('glsl-shaders', chain);
     }
+    return;
+  }
 
-    // 4) Anime4K GLSL 实时超分着色器链
-    final chain = await Anime4kShaders.buildShaderChain(anime4kMode);
-    await platform.setProperty('glsl-shaders', chain);
-  } catch (_) {}
+  // 2) Windows / Android 管线
+  final isOffscreenVo = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  final needsCopyHwdec = anime4kMode != Anime4kMode.off || (isOffscreenVo && interpolationEnabled);
+
+  await safeSet('hwdec', needsCopyHwdec ? 'auto-copy-safe' : 'auto-safe');
+  await safeSet('tls-verify', 'no');
+  await safeSet('cache', 'yes');
+  await safeSet('cache-pause-initial', 'no');
+  await safeSet('demuxer-max-bytes', '48MiB');
+  await safeSet('demuxer-max-back-bytes', '24MiB');
+  await safeSet('demuxer-readahead-secs', '30');
+  await safeSet('network-timeout', '15');
+  await safeSet('hls-bitrate', 'max');
+  await safeSet('hr-seek', 'no');
+  await safeSet('framedrop', 'vo');
+  await safeSet('vd-lavc-fast', 'yes');
+  await safeSet('vd-lavc-threads', '0');
+
+  if (isOffscreenVo) {
+    await safeSet('interpolation', 'no');
+    await safeSet('video-sync', 'audio');
+    await safeSet('video-timing-offset', '0');
+    if (interpolationEnabled) {
+      final vf = interpolationMode == InterpolationMode.oversample
+          ? 'lavfi=[framerate=fps=60:interp_start=64:interp_end=192:scene=12]'
+          : 'lavfi=[framerate=fps=60:interp_start=0:interp_end=255:scene=12]';
+      await safeSet('vf', vf);
+    } else {
+      await safeSet('vf', '');
+    }
+  } else {
+    await safeSet('vf', '');
+    if (interpolationEnabled) {
+      await safeSet('video-sync', 'display-vdrop');
+      await safeSet('interpolation', 'yes');
+      await safeSet('tscale', interpolationMode.tscale);
+    } else {
+      await safeSet('interpolation', 'no');
+      await safeSet('video-sync', 'audio');
+    }
+  }
+
+  final chain = await Anime4kShaders.buildShaderChain(anime4kMode);
+  await safeSet('glsl-shaders', chain);
 }

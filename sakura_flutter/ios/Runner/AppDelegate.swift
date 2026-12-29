@@ -12,6 +12,11 @@ import UIKit
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  override func applicationWillEnterForeground(_ application: UIApplication) {
+    super.applicationWillEnterForeground(application)
+    configureAudioSession()
+  }
+
   /// 确保 iOS 侧边物理静音开关打开时看番剧依然正常出声，并支持锁屏/蓝牙音频
   private func configureAudioSession() {
     let session = AVAudioSession.sharedInstance()

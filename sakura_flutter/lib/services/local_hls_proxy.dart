@@ -45,7 +45,28 @@ class LocalHlsProxy {
   static const int _maxPrefetchBytes = 12 * 1024 * 1024;
 
   Future<int> ensureStarted() async {
-    if (_server != null && _port > 0) return _port;
+    if (_server != null && _port > 0) {
+      // iOS 切后台恢复时校验本地回环端口是否仍存活，异常则自动重建
+      if (Platform.isIOS) {
+        try {
+          final sock = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            _port,
+            timeout: const Duration(milliseconds: 350),
+          );
+          sock.destroy();
+          return _port;
+        } catch (_) {
+          try {
+            await _server?.close(force: true);
+          } catch (_) {}
+          _server = null;
+          _port = 0;
+        }
+      } else {
+        return _port;
+      }
+    }
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: true);
     _server = server;
     _port = server.port;

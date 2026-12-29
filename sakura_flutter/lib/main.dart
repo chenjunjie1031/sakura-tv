@@ -14,9 +14,13 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 120;
   PaintingBinding.instance.imageCache.maximumSizeBytes = 120 * 1024 * 1024;
   MediaKit.ensureInitialized();
-  await LocalHlsProxy.instance.ensureStarted();
-  // 后台静默预解压 Anime4K GLSL 着色器，首次点播零等待
-  Anime4kShaders.ensureExtracted();
+  try {
+    await LocalHlsProxy.instance.ensureStarted();
+  } catch (_) {}
+  // 后台静默预解压 Anime4K GLSL 着色器（仅非 iOS 平台默认启用）
+  if (!Platform.isIOS) {
+    Anime4kShaders.ensureExtracted();
+  }
 
   if (Platform.isWindows) {
     await windowManager.ensureInitialized();
