@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import '../models/models.dart';
+import '../services/user_library_store.dart';
 import '../services/yhdmtv_repository.dart';
 
 class LibrarySlice {
@@ -13,9 +14,26 @@ class LibrarySlice {
 /// 配合 IndexedStack 保持各 Tab 滚动位置，看番返回与切 Tab 均为 0ms 零转圈瞬回。
 class SakuraAppState extends ChangeNotifier {
   final _repo = YhdmtvRepository.instance;
+  final UserLibraryStore libraryStore = UserLibraryStore.instance;
+
+  SakuraAppState() {
+    libraryStore.addListener(_onLibraryStoreChanged);
+  }
+
+  void _onLibraryStoreChanged() {
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    libraryStore.removeListener(_onLibraryStoreChanged);
+    super.dispose();
+  }
 
   int mainTab = 0;
   int discoverSubTab = 0;
+  int mySubTab = 0; // 0: 我的追番, 1: 历史播放
+  FollowStatus? followFilter;
 
   void setMainTab(int idx) {
     if (mainTab == idx) return;
@@ -25,6 +43,30 @@ class SakuraAppState extends ChangeNotifier {
     if (idx == 1) ensureLibraryLoaded();
     if (idx == 2) ensureRankLoaded();
     if (idx == 3) _ensureDiscoverTabLoaded();
+  }
+
+  void setMySubTab(int idx) {
+    if (mySubTab == idx) return;
+    mySubTab = idx;
+    notifyListeners();
+  }
+
+  void setFollowFilter(FollowStatus? status) {
+    if (followFilter == status) return;
+    followFilter = status;
+    notifyListeners();
+  }
+
+  void openFollowTab() {
+    mainTab = 4;
+    mySubTab = 0;
+    notifyListeners();
+  }
+
+  void openHistoryTab() {
+    mainTab = 4;
+    mySubTab = 1;
+    notifyListeners();
   }
 
   void setDiscoverSubTab(int idx) {
@@ -55,10 +97,12 @@ class SakuraAppState extends ChangeNotifier {
       homeData = data;
       homeLoading = false;
       notifyListeners();
-      // 首页完成后静默预热 PoW 盾与播放票据
+      // 首页首屏渲染完毕后再延迟 450ms 静默预热 PoW 盾与票据，不与首屏封面解码争抢资源
       if (data.banners.isNotEmpty) {
         final b = data.banners.first;
-        _repo.prewarmGuardAsync(b.id, b.categoryId);
+        Future<void>.delayed(const Duration(milliseconds: 450), () {
+          _repo.prewarmGuardAsync(b.id, b.categoryId);
+        });
       }
     } catch (e) {
       if (homeData == null) homeError = e.toString();

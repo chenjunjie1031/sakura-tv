@@ -1,8 +1,15 @@
+import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import '../models/models.dart';
+import '../services/user_library_store.dart';
 import '../services/yhdmtv_repository.dart';
 import '../state/app_state.dart';
+import '../widgets/home_hero_spotlight.dart';
 import '../widgets/sakura_widgets.dart';
+import 'my_library_tab.dart';
 import 'player_detail_page.dart';
 
 /// 响应式三端主壳：
@@ -19,6 +26,12 @@ class MainShellPage extends StatefulWidget {
 
 class _MainShellPageState extends State<MainShellPage> {
   SakuraAppState get vm => widget.appState;
+  // 懒挂载 Tab 集合：启动只构建首页，减少首帧 60%+ Widget 与动画节点，访问后常驻保持滚动位置
+  final Set<int> _mountedTabs = {0};
+  final ScrollController _homeScrollCtrl = ScrollController();
+  final ScrollController _libraryScrollCtrl = ScrollController();
+  final ScrollController _rankScrollCtrl = ScrollController();
+  DateTime? _lastBackPressedAt;
 
   @override
   void initState() {
@@ -26,8 +39,52 @@ class _MainShellPageState extends State<MainShellPage> {
     vm.ensureHomeLoaded();
   }
 
-  void _openAnime(int vid, int cid) {
-    Navigator.of(context).push(adaptivePageRoute(PlayerDetailPage(vodId: vid, categoryId: cid)));
+  @override
+  void dispose() {
+    _homeScrollCtrl.dispose();
+    _libraryScrollCtrl.dispose();
+    _rankScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollCurrentTabToTop(int idx) {
+    final ctrl = switch (idx) {
+      0 => _homeScrollCtrl,
+      1 => _libraryScrollCtrl,
+      2 => _rankScrollCtrl,
+      _ => null,
+    };
+    if (ctrl != null && ctrl.hasClients && ctrl.offset > 0) {
+      ctrl.animateTo(
+        0,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  void _openAnime(
+    int vid,
+    int cid, {
+    int episodeId = 0,
+    int? positionMs,
+    String title = '',
+    String cover = '',
+    String coverFallback = '',
+  }) {
+    Navigator.of(context).push(
+      adaptivePageRoute(
+        PlayerDetailPage(
+          vodId: vid,
+          categoryId: cid,
+          initialEpisodeId: episodeId,
+          initialPositionMs: positionMs,
+          initialTitle: title,
+          initialCover: cover,
+          initialCoverFallback: coverFallback,
+        ),
+      ),
+    );
   }
 
   void _openSearch() {
@@ -54,53 +111,104 @@ class _MainShellPageState extends State<MainShellPage> {
       builder: (_, __) {
         final width = MediaQuery.of(context).size.width;
         final isWide = width >= 840;
+        _mountedTabs.add(vm.mainTab);
 
         final pages = IndexedStack(
           index: vm.mainTab,
           children: [
             _HomeTab(
               vm: vm,
+              scrollController: _homeScrollCtrl,
               onOpenSearch: _openSearch,
               onOpenAnime: _openAnime,
               onJumpCategory: _jumpCategory,
               onJumpDiscover: () => vm.setMainTab(3),
+              onJumpHistory: vm.openHistoryTab,
             ),
-            _LibraryTab(vm: vm, onOpenSearch: _openSearch, onOpenAnime: _openAnime),
-            _RankTab(vm: vm, onOpenAnime: _openAnime),
-            _DiscoverTab(vm: vm, onOpenAnime: _openAnime, onOpenTopic: _openTopic, onOpenNews: _openNews),
+            _mountedTabs.contains(1)
+                ? _LibraryTab(
+                    vm: vm,
+                    scrollController: _libraryScrollCtrl,
+                    onOpenSearch: _openSearch,
+                    onOpenAnime: _openAnime,
+                  )
+                : const SizedBox.shrink(),
+            _mountedTabs.contains(2)
+                ? _RankTab(
+                    vm: vm,
+                    scrollController: _rankScrollCtrl,
+                    onOpenAnime: _openAnime,
+                  )
+                : const SizedBox.shrink(),
+            _mountedTabs.contains(3)
+                ? _DiscoverTab(vm: vm, onOpenAnime: _openAnime, onOpenTopic: _openTopic, onOpenNews: _openNews)
+                : const SizedBox.shrink(),
+            _mountedTabs.contains(4)
+                ? MyLibraryTab(
+                    vm: vm,
+                    onOpenAnime: _openAnime,
+                    onJumpHome: () => vm.setMainTab(0),
+                    onJumpLibrary: () => vm.setMainTab(1),
+                  )
+                : const SizedBox.shrink(),
           ],
         );
 
         if (isWide) {
-          // Windows 桌面 / 平板宽屏侧边栏布局
+          final historyActive = vm.mainTab == 4 && vm.mySubTab == 1;
+          // Windows 桌面 / 平板宽屏侧边栏布局（对标 B 站桌面客户端：追番主导航 + 历史播放快捷入口）
           return Scaffold(
             backgroundColor: SakuraColors.bg,
             body: Row(
               children: [
                 NavigationRail(
                   selectedIndex: vm.mainTab,
-                  onDestinationSelected: vm.setMainTab,
+                  onDestinationSelected: (idx) {
+                    if (idx == 4) {
+                      vm.openFollowTab();
+                    } else {
+                      vm.setMainTab(idx);
+                    }
+                  },
                   backgroundColor: SakuraColors.surface,
                   indicatorColor: SakuraColors.pinkSoft,
                   labelType: NavigationRailLabelType.all,
                   minWidth: 78,
                   leading: Padding(
-                    padding: const EdgeInsets.only(top: 14, bottom: 18),
+                    padding: const EdgeInsets.only(top: 16, bottom: 20),
                     child: Column(
                       children: [
                         Container(
-                          width: 40,
-                          height: 40,
+                          width: 44,
+                          height: 44,
                           decoration: BoxDecoration(
-                            color: SakuraColors.pinkSoft,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: SakuraColors.pink, width: 1.2),
+                            borderRadius: BorderRadius.circular(13),
+                            border: Border.all(color: const Color(0x44FF5C8D), width: 1),
+                            boxShadow: const [
+                              BoxShadow(color: Color(0x4DFF5C8D), blurRadius: 14, offset: Offset(0, 4)),
+                            ],
                           ),
-                          alignment: Alignment.center,
-                          child: const Icon(Icons.play_arrow_rounded, color: SakuraColors.pink, size: 26),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.asset(
+                              'assets/icon/app_icon.png',
+                              width: 44,
+                              height: 44,
+                              fit: BoxFit.cover,
+                              filterQuality: FilterQuality.medium,
+                            ),
+                          ),
                         ),
-                        const SizedBox(height: 6),
-                        const Text('樱花TV', style: TextStyle(color: SakuraColors.pink, fontSize: 12, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 7),
+                        const Text(
+                          '樱花TV',
+                          style: TextStyle(
+                            color: SakuraColors.textPrimary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.4,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -108,11 +216,54 @@ class _MainShellPageState extends State<MainShellPage> {
                     child: Align(
                       alignment: Alignment.bottomCenter,
                       child: Padding(
-                        padding: const EdgeInsets.only(bottom: 18),
-                        child: IconButton(
-                          tooltip: '搜索番剧',
-                          onPressed: _openSearch,
-                          icon: const Icon(Icons.search, color: SakuraColors.textSecondary),
+                        padding: const EdgeInsets.only(bottom: 16),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Tooltip(
+                              message: '历史播放',
+                              child: MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: vm.openHistoryTab,
+                                  child: Container(
+                                    width: 56,
+                                    padding: const EdgeInsets.symmetric(vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: historyActive ? SakuraColors.pinkSoft : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.history_rounded,
+                                          size: 22,
+                                          color: historyActive ? SakuraColors.pink : SakuraColors.textSecondary,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '历史',
+                                          style: TextStyle(
+                                            color: historyActive ? SakuraColors.pink : SakuraColors.textSecondary,
+                                            fontSize: 11,
+                                            fontWeight: historyActive ? FontWeight.bold : FontWeight.normal,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            IconButton(
+                              tooltip: '搜索番剧',
+                              onPressed: _openSearch,
+                              icon: const Icon(Icons.search, color: SakuraColors.textSecondary),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -126,6 +277,7 @@ class _MainShellPageState extends State<MainShellPage> {
                     NavigationRailDestination(icon: Icon(Icons.grid_view_outlined), selectedIcon: Icon(Icons.grid_view), label: Text('片库')),
                     NavigationRailDestination(icon: Icon(Icons.whatshot_outlined), selectedIcon: Icon(Icons.whatshot), label: Text('热榜')),
                     NavigationRailDestination(icon: Icon(Icons.explore_outlined), selectedIcon: Icon(Icons.explore), label: Text('发现')),
+                    NavigationRailDestination(icon: Icon(Icons.subscriptions_outlined), selectedIcon: Icon(Icons.subscriptions), label: Text('追番')),
                   ],
                 ),
                 const VerticalDivider(width: 1, thickness: 1, color: SakuraColors.divider),
@@ -135,22 +287,60 @@ class _MainShellPageState extends State<MainShellPage> {
           );
         }
 
-        // Android / iOS 移动端底部导航栏布局
-        return Scaffold(
-          backgroundColor: SakuraColors.bg,
-          body: SafeArea(bottom: false, child: pages),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: vm.mainTab,
-            onDestinationSelected: vm.setMainTab,
-            backgroundColor: SakuraColors.surface,
-            indicatorColor: SakuraColors.pinkSoft,
-            height: 64,
-            destinations: const [
-              NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home, color: SakuraColors.pink), label: '首页'),
-              NavigationDestination(icon: Icon(Icons.grid_view_outlined), selectedIcon: Icon(Icons.grid_view, color: SakuraColors.pink), label: '片库'),
-              NavigationDestination(icon: Icon(Icons.whatshot_outlined), selectedIcon: Icon(Icons.whatshot, color: SakuraColors.pink), label: '热榜'),
-              NavigationDestination(icon: Icon(Icons.explore_outlined), selectedIcon: Icon(Icons.explore, color: SakuraColors.pink), label: '发现'),
-            ],
+        // Android / iOS 移动端底部导航栏布局（支持点击当前 Tab 平滑回顶 + Android 双击防误退）
+        return PopScope(
+          canPop: !Platform.isAndroid,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop || !Platform.isAndroid) return;
+            if (vm.mainTab != 0) {
+              vm.setMainTab(0);
+              return;
+            }
+            final now = DateTime.now();
+            if (_lastBackPressedAt == null || now.difference(_lastBackPressedAt!) > const Duration(seconds: 2)) {
+              _lastBackPressedAt = now;
+              ScaffoldMessenger.of(context)
+                ..hideCurrentSnackBar()
+                ..showSnackBar(
+                  const SnackBar(
+                    content: Text('再按一次返回退出樱花TV'),
+                    duration: Duration(milliseconds: 1800),
+                  ),
+                );
+            } else {
+              SystemNavigator.pop();
+            }
+          },
+          child: Scaffold(
+            backgroundColor: SakuraColors.bg,
+            body: SafeArea(bottom: false, child: pages),
+            bottomNavigationBar: DecoratedBox(
+              decoration: const BoxDecoration(
+                color: SakuraColors.surface,
+                border: Border(top: BorderSide(color: SakuraColors.divider, width: 0.7)),
+              ),
+              child: NavigationBar(
+                selectedIndex: vm.mainTab,
+                onDestinationSelected: (idx) {
+                  HapticFeedback.selectionClick();
+                  if (idx == vm.mainTab) {
+                    _scrollCurrentTabToTop(idx);
+                  } else {
+                    vm.setMainTab(idx);
+                  }
+                },
+                backgroundColor: SakuraColors.surface,
+                indicatorColor: SakuraColors.pinkSoft,
+                height: 62,
+                destinations: const [
+                  NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home, color: SakuraColors.pink), label: '首页'),
+                  NavigationDestination(icon: Icon(Icons.grid_view_outlined), selectedIcon: Icon(Icons.grid_view, color: SakuraColors.pink), label: '片库'),
+                  NavigationDestination(icon: Icon(Icons.whatshot_outlined), selectedIcon: Icon(Icons.whatshot, color: SakuraColors.pink), label: '热榜'),
+                  NavigationDestination(icon: Icon(Icons.explore_outlined), selectedIcon: Icon(Icons.explore, color: SakuraColors.pink), label: '发现'),
+                  NavigationDestination(icon: Icon(Icons.subscriptions_outlined), selectedIcon: Icon(Icons.subscriptions, color: SakuraColors.pink), label: '追番'),
+                ],
+              ),
+            ),
           ),
         );
       },
@@ -171,32 +361,48 @@ int _responsiveGridCols(double width) {
 
 class _HomeTab extends StatelessWidget {
   final SakuraAppState vm;
+  final ScrollController scrollController;
   final VoidCallback onOpenSearch;
-  final void Function(int vid, int cid) onOpenAnime;
+  final OpenAnimeWithProgress onOpenAnime;
   final ValueChanged<int> onJumpCategory;
   final VoidCallback onJumpDiscover;
+  final VoidCallback onJumpHistory;
 
   const _HomeTab({
     required this.vm,
+    required this.scrollController,
     required this.onOpenSearch,
     required this.onOpenAnime,
     required this.onJumpCategory,
     required this.onJumpDiscover,
+    required this.onJumpHistory,
   });
 
   @override
   Widget build(BuildContext context) {
     final data = vm.homeData;
     final isWide = MediaQuery.of(context).size.width >= 840;
+    final horizontalPad = isWide ? 20.0 : 14.0;
 
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+          padding: EdgeInsets.fromLTRB(horizontalPad, 12, horizontalPad, 10),
           child: Row(
             children: [
               if (!isWide) ...[
-                const Text('樱花TV', style: TextStyle(color: SakuraColors.pink, fontSize: 20, fontWeight: FontWeight.w800)),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Image.asset(
+                    'assets/icon/app_icon.png',
+                    width: 28,
+                    height: 28,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Text('樱花TV', style: TextStyle(color: SakuraColors.pink, fontSize: 19, fontWeight: FontWeight.w800)),
                 const SizedBox(width: 10),
               ],
               Expanded(
@@ -205,16 +411,17 @@ class _HomeTab extends StatelessWidget {
                   child: GestureDetector(
                     onTap: onOpenSearch,
                     child: Container(
-                      height: 38,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
                       decoration: BoxDecoration(
-                        color: SakuraColors.cardBg,
-                        borderRadius: BorderRadius.circular(19),
+                        color: SakuraColors.surface,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: SakuraColors.divider, width: 1),
                       ),
                       child: const Row(
                         children: [
-                          Icon(Icons.search, color: SakuraColors.textSecondary, size: 18),
-                          SizedBox(width: 8),
+                          Icon(Icons.search_rounded, color: SakuraColors.pink, size: 18),
+                          SizedBox(width: 10),
                           Text('搜索番剧、国漫、剧场版...', style: TextStyle(color: SakuraColors.textSecondary, fontSize: 13)),
                         ],
                       ),
@@ -222,193 +429,465 @@ class _HomeTab extends StatelessWidget {
                   ),
                 ),
               ),
-              if (isWide) ...[
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: '刷新首页',
-                  onPressed: () => vm.ensureHomeLoaded(forceRefresh: true),
-                  icon: const Icon(Icons.refresh, color: SakuraColors.textSecondary),
-                ),
-              ],
             ],
           ),
         ),
         Expanded(
-          child: data == null && vm.homeLoading
-              ? const HomeSkeleton()
-              : data == null && vm.homeError != null
+          child: data == null
+              ? (vm.homeError != null
                   ? CenterErrorView(message: vm.homeError!, onRetry: () => vm.ensureHomeLoaded(forceRefresh: true))
-                  : RefreshIndicator(
+                  : const HomeSkeleton())
+              : LayoutBuilder(
+                  builder: (context, constraints) {
+                    final contentWidth = constraints.maxWidth;
+                    final posterCols = contentWidth >= 1420
+                        ? 7
+                        : contentWidth >= 1120
+                            ? 6
+                            : contentWidth >= 840
+                                ? 5
+                                : contentWidth >= 560
+                                    ? 4
+                                    : 3;
+                    final continueCols = contentWidth >= 1220
+                        ? 5
+                        : contentWidth >= 900
+                            ? 4
+                            : contentWidth >= 600
+                                ? 3
+                                : 2;
+                    final continueItems = vm.libraryStore.histories.take(continueCols).toList();
+
+                    return RefreshIndicator(
                       color: SakuraColors.pink,
                       backgroundColor: SakuraColors.surface,
                       onRefresh: () => vm.ensureHomeLoaded(forceRefresh: true),
-                      child: ListView(
+                      child: CustomScrollView(
+                        controller: scrollController,
                         key: const PageStorageKey('home_scroll'),
-                        physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
-                        padding: const EdgeInsets.only(bottom: 20),
-                        children: [
-                          if (data!.banners.isNotEmpty)
-                            SizedBox(
-                              height: isWide ? 210 : 168,
-                              child: ListView.separated(
-                                scrollDirection: Axis.horizontal,
-                                padding: const EdgeInsets.symmetric(horizontal: 14),
-                                itemCount: data.banners.take(8).length,
-                                separatorBuilder: (_, __) => const SizedBox(width: 12),
-                                itemBuilder: (_, i) {
-                                  final b = data.banners[i];
-                                  return MouseRegion(
-                                    cursor: SystemMouseCursors.click,
-                                    child: GestureDetector(
-                                      onTap: () => onOpenAnime(b.id, b.categoryId),
-                                      child: SizedBox(
-                                        width: isWide ? 380 : 308,
-                                        child: ClipRRect(
-                                          borderRadius: BorderRadius.circular(14),
-                                          child: Stack(
-                                            fit: StackFit.expand,
-                                            children: [
-                                              SakuraCoverImage(url: b.imageUrl, memCacheWidth: 960),
-                                              Container(
-                                                decoration: const BoxDecoration(
-                                                  gradient: LinearGradient(
-                                                    begin: Alignment.topCenter,
-                                                    end: Alignment.bottomCenter,
-                                                    colors: [Color(0x22000000), Color(0xDD0D0E14)],
-                                                  ),
-                                                ),
-                                              ),
-                                              Positioned(
-                                                left: 12,
-                                                right: 12,
-                                                bottom: 12,
-                                                child: Column(
-                                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                                  children: [
-                                                    Row(
-                                                      children: [
-                                                        Container(
-                                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                          decoration: BoxDecoration(color: SakuraColors.pink, borderRadius: BorderRadius.circular(4)),
-                                                          child: Text(b.categoryName, style: const TextStyle(color: Colors.white, fontSize: 10)),
-                                                        ),
-                                                        if (b.note.isNotEmpty) ...[
-                                                          const SizedBox(width: 6),
-                                                          Container(
-                                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                            decoration: BoxDecoration(color: const Color(0x99000000), borderRadius: BorderRadius.circular(4)),
-                                                            child: Text(b.note, style: const TextStyle(color: Colors.white, fontSize: 10)),
-                                                          ),
-                                                        ],
-                                                      ],
-                                                    ),
-                                                    const SizedBox(height: 5),
-                                                    Text(
-                                                      b.title,
-                                                      maxLines: 1,
-                                                      overflow: TextOverflow.ellipsis,
-                                                      style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
-                                                    ),
-                                                    if (b.desc.isNotEmpty)
-                                                      Text(
-                                                        b.desc,
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow.ellipsis,
-                                                        style: const TextStyle(color: Color(0xFFD0D4E0), fontSize: 11),
-                                                      ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                },
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(720),
+                        physics: isIosPlatform
+                            ? const BouncingScrollPhysics()
+                            : const AlwaysScrollableScrollPhysics(),
+                        slivers: [
+                          if (data.banners.isNotEmpty)
+                            SliverPadding(
+                              padding: EdgeInsets.fromLTRB(horizontalPad, 4, horizontalPad, 0),
+                              sliver: SliverToBoxAdapter(
+                                child: HomeHeroSpotlight(
+                                  banners: data.banners,
+                                  isWide: isWide && contentWidth >= 780,
+                                  onOpenBanner: (b) => onOpenAnime(
+                                    b.id,
+                                    b.categoryId,
+                                    title: b.title,
+                                    cover: b.imageUrl,
+                                  ),
+                                ),
                               ),
                             ),
-                          const SizedBox(height: 14),
-                          SizedBox(
-                            height: 36,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
-                              children: [
-                                _chip('今日更新', highlight: true, onTap: onJumpDiscover),
-                                for (final cat in SiteConstants.categories)
-                                  _chip(cat.name, highlight: false, onTap: () => onJumpCategory(cat.id)),
-                              ],
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(horizontalPad, 16, horizontalPad, 4),
+                            sliver: SliverToBoxAdapter(
+                              child: isWide
+                                  ? Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        _chip('今日更新', highlight: true, onTap: onJumpDiscover, inWrap: true),
+                                        for (final cat in SiteConstants.categories)
+                                          _chip(
+                                            cat.name,
+                                            highlight: false,
+                                            onTap: () => onJumpCategory(cat.id),
+                                            inWrap: true,
+                                          ),
+                                      ],
+                                    )
+                                  : SizedBox(
+                                      height: 34,
+                                      child: ListView(
+                                        scrollDirection: Axis.horizontal,
+                                        children: [
+                                          _chip('今日更新', highlight: true, onTap: onJumpDiscover),
+                                          for (final cat in SiteConstants.categories)
+                                            _chip(cat.name, highlight: false, onTap: () => onJumpCategory(cat.id)),
+                                        ],
+                                      ),
+                                    ),
                             ),
                           ),
-                          const SizedBox(height: 16),
-                          for (final sec in data.sections) ...[
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Text(sec.title, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 16, fontWeight: FontWeight.bold)),
-                                  if (sec.categoryId != null)
-                                    MouseRegion(
-                                      cursor: SystemMouseCursors.click,
-                                      child: GestureDetector(
-                                        onTap: () => onJumpCategory(sec.categoryId!),
-                                        child: const Text('更多 >', style: TextStyle(color: SakuraColors.textSecondary, fontSize: 12)),
-                                      ),
+                          if (continueItems.isNotEmpty) ...[
+                            SliverPadding(
+                              padding: EdgeInsets.fromLTRB(horizontalPad, 18, horizontalPad, 10),
+                              sliver: SliverToBoxAdapter(
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    const Row(
+                                      children: [
+                                        Icon(Icons.history_rounded, color: SakuraColors.pink, size: 19),
+                                        SizedBox(width: 7),
+                                        Text(
+                                          '继续观看',
+                                          style: TextStyle(
+                                            color: SakuraColors.textPrimary,
+                                            fontSize: 16.5,
+                                            fontWeight: FontWeight.w800,
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                ],
+                                    _sectionActionPill('全部历史 >', onJumpHistory),
+                                  ],
+                                ),
                               ),
                             ),
-                            const SizedBox(height: 10),
-                            SizedBox(
-                              height: isWide ? 225 : 196,
-                              child: ListView.separated(
-                                scrollDirection: Axis.horizontal,
-                                padding: const EdgeInsets.symmetric(horizontal: 14),
-                                itemCount: sec.items.take(16).length,
-                                separatorBuilder: (_, __) => const SizedBox(width: 12),
-                                itemBuilder: (_, i) {
-                                  final it = sec.items[i];
-                                  return SizedBox(
-                                    width: isWide ? 132 : 112,
-                                    child: AnimePosterCard(item: it, onTap: () => onOpenAnime(it.id, it.categoryId)),
-                                  );
-                                },
+                            SliverPadding(
+                              padding: EdgeInsets.symmetric(horizontal: horizontalPad),
+                              sliver: SliverGrid(
+                                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: continueCols,
+                                  mainAxisExtent: isWide ? 168 : 154,
+                                  crossAxisSpacing: 14,
+                                  mainAxisSpacing: 14,
+                                ),
+                                delegate: SliverChildBuilderDelegate(
+                                  (_, i) {
+                                    final h = continueItems[i];
+                                    return _ContinueWatchCard(
+                                      item: h,
+                                      onTap: () => onOpenAnime(
+                                        h.vodId,
+                                        h.categoryId,
+                                        episodeId: h.episodeId,
+                                        positionMs: h.isFinished ? 0 : h.positionMs,
+                                        title: h.title,
+                                        cover: h.cover,
+                                        coverFallback: h.coverFallback,
+                                      ),
+                                      onRemove: () => vm.libraryStore.removeHistory(h.vodId, h.categoryId),
+                                    );
+                                  },
+                                  childCount: continueItems.length,
+                                ),
                               ),
                             ),
-                            const SizedBox(height: 16),
                           ],
+                          for (final sec in data.sections)
+                            if (sec.items.isNotEmpty) ...[
+                              SliverPadding(
+                                padding: EdgeInsets.fromLTRB(horizontalPad, 22, horizontalPad, 12),
+                                sliver: SliverToBoxAdapter(
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Container(
+                                            width: 3.5,
+                                            height: 17,
+                                            decoration: BoxDecoration(
+                                              gradient: SakuraColors.pinkGradient,
+                                              borderRadius: BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 9),
+                                          Text(
+                                            sec.title,
+                                            style: const TextStyle(
+                                              color: SakuraColors.textPrimary,
+                                              fontSize: 17,
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      if (sec.categoryId != null)
+                                        _sectionActionPill('查看更多 >', () => onJumpCategory(sec.categoryId!)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              SliverPadding(
+                                padding: EdgeInsets.symmetric(horizontal: horizontalPad),
+                                sliver: SliverGrid(
+                                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                    crossAxisCount: posterCols,
+                                    childAspectRatio: 0.60,
+                                    crossAxisSpacing: isWide ? 14 : 10,
+                                    mainAxisSpacing: isWide ? 16 : 12,
+                                  ),
+                                  delegate: SliverChildBuilderDelegate(
+                                    (_, i) {
+                                      final it = sec.items[i];
+                                      return AnimePosterCard(
+                                        item: it,
+                                        onTap: () => onOpenAnime(
+                                          it.id,
+                                          it.categoryId,
+                                          title: it.title,
+                                          cover: it.cover,
+                                          coverFallback: it.coverFallback,
+                                        ),
+                                      );
+                                    },
+                                    childCount: math.min(sec.items.length, posterCols * 2),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          const SliverPadding(padding: EdgeInsets.only(bottom: 28)),
                         ],
                       ),
-                    ),
+                    );
+                  },
+                ),
         ),
       ],
     );
   }
 
-  Widget _chip(String label, {required bool highlight, required VoidCallback onTap}) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
+  Widget _sectionActionPill(String label, VoidCallback onTap) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+          decoration: BoxDecoration(
+            color: SakuraColors.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: SakuraColors.divider, width: 0.9),
+          ),
+          child: Text(label, style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 11.5)),
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(
+    String label, {
+    required bool highlight,
+    required VoidCallback onTap,
+    bool inWrap = false,
+  }) {
+    final pill = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: highlight ? SakuraColors.pinkSoft : SakuraColors.surface,
+            borderRadius: BorderRadius.circular(17),
+            border: Border.all(
+              color: highlight ? SakuraColors.pink : SakuraColors.divider,
+              width: 0.9,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: highlight ? SakuraColors.pink : SakuraColors.textPrimary,
+              fontSize: 12.5,
+              fontWeight: highlight ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+    if (inWrap) {
+      return UnconstrainedBox(child: pill);
+    }
+    return Padding(padding: const EdgeInsets.only(right: 8), child: pill);
+  }
+}
+
+class _ContinueWatchCard extends StatefulWidget {
+  final WatchHistoryItem item;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  const _ContinueWatchCard({
+    required this.item,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  @override
+  State<_ContinueWatchCard> createState() => _ContinueWatchCardState();
+}
+
+class _ContinueWatchCardState extends State<_ContinueWatchCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final h = widget.item;
+    return RepaintBoundary(
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
         child: GestureDetector(
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 13),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: highlight ? SakuraColors.pinkSoft : SakuraColors.cardBg,
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Text(
-              label,
-              style: TextStyle(
-                color: highlight ? SakuraColors.pink : SakuraColors.textPrimary,
-                fontSize: 12,
-                fontWeight: highlight ? FontWeight.bold : FontWeight.normal,
+          onTap: widget.onTap,
+          onLongPress: isDesktopPlatform
+              ? null
+              : () {
+                  HapticFeedback.mediumImpact();
+                  showModalBottomSheet<void>(
+                    context: context,
+                    backgroundColor: SakuraColors.surface,
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+                    ),
+                    builder: (sheetCtx) => SafeArea(
+                      top: false,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              h.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 15, fontWeight: FontWeight.bold),
+                            ),
+                            const SizedBox(height: 10),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(Icons.play_arrow_rounded, color: SakuraColors.pink),
+                              title: Text('继续观看 ${h.episodeName}', style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 14)),
+                              onTap: () {
+                                Navigator.of(sheetCtx).pop();
+                                widget.onTap();
+                              },
+                            ),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(Icons.delete_outline_rounded, color: SakuraColors.textSecondary),
+                              title: const Text('从继续观看移除', style: TextStyle(color: SakuraColors.textPrimary, fontSize: 14)),
+                              onTap: () {
+                                Navigator.of(sheetCtx).pop();
+                                widget.onRemove();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: _hovered ? SakuraColors.pink : SakuraColors.divider,
+                      width: _hovered ? 1.4 : 1,
+                    ),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(9),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        SakuraCoverImage(
+                          url: h.cover,
+                          fallbackUrl: h.coverFallback,
+                          memCacheWidth: 460,
+                        ),
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Color(0x22000000), Color(0xCC0D0E14)],
+                            ),
+                          ),
+                        ),
+                        if (_hovered)
+                          Positioned(
+                            top: 5,
+                            right: 5,
+                            child: GestureDetector(
+                              onTap: widget.onRemove,
+                              child: Container(
+                                width: 22,
+                                height: 22,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xB8000000),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(Icons.close, color: Colors.white, size: 13),
+                              ),
+                            ),
+                          ),
+                        Positioned(
+                          left: 7,
+                          right: 7,
+                          bottom: 7,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  h.episodeName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                h.isFinished ? '已看完' : formatWatchTimeMs(h.positionMs),
+                                style: const TextStyle(color: Color(0xFFE5E7F0), fontSize: 10),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: LinearProgressIndicator(
+                            value: h.durationMs > 0 ? h.progressRatio : 0.08,
+                            minHeight: 3,
+                            backgroundColor: const Color(0x55FFFFFF),
+                            valueColor: const AlwaysStoppedAnimation(SakuraColors.pink),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            ),
+              const SizedBox(height: 6),
+              Text(
+                h.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: _hovered ? SakuraColors.pink : SakuraColors.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '上次看到 · ${formatRelativeWatchedAt(h.watchedAtMs)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 10.5),
+              ),
+            ],
           ),
         ),
       ),
@@ -422,10 +901,16 @@ class _HomeTab extends StatelessWidget {
 
 class _LibraryTab extends StatelessWidget {
   final SakuraAppState vm;
+  final ScrollController scrollController;
   final VoidCallback onOpenSearch;
-  final void Function(int vid, int cid) onOpenAnime;
+  final OpenAnimeWithProgress onOpenAnime;
 
-  const _LibraryTab({required this.vm, required this.onOpenSearch, required this.onOpenAnime});
+  const _LibraryTab({
+    required this.vm,
+    required this.scrollController,
+    required this.onOpenSearch,
+    required this.onOpenAnime,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -510,36 +995,47 @@ class _LibraryTab extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         Expanded(
-          child: slice == null && vm.libraryLoading
-              ? PosterGridSkeleton(crossAxisCount: cols)
-              : slice == null && vm.libraryError != null
+          child: slice == null
+              ? (vm.libraryError != null
                   ? CenterErrorView(message: vm.libraryError!, onRetry: () => vm.ensureLibraryLoaded(forceRefresh: true))
-                  : RefreshIndicator(
-                      color: SakuraColors.pink,
-                      backgroundColor: SakuraColors.surface,
-                      onRefresh: () => vm.ensureLibraryLoaded(forceRefresh: true),
-                      child: CustomScrollView(
-                        key: const PageStorageKey('library_scroll'),
-                        physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
-                        slivers: [
-                          SliverPadding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                            sliver: SliverGrid(
-                              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: cols,
-                                childAspectRatio: 0.60,
-                                crossAxisSpacing: 12,
-                                mainAxisSpacing: 14,
-                              ),
-                              delegate: SliverChildBuilderDelegate(
-                                (_, i) {
-                                  final it = slice.items[i];
-                                  return AnimePosterCard(item: it, onTap: () => onOpenAnime(it.id, it.categoryId));
-                                },
-                                childCount: slice!.items.length,
-                              ),
-                            ),
+                  : PosterGridSkeleton(crossAxisCount: cols))
+              : RefreshIndicator(
+                  color: SakuraColors.pink,
+                  backgroundColor: SakuraColors.surface,
+                  onRefresh: () => vm.ensureLibraryLoaded(forceRefresh: true),
+                  child: CustomScrollView(
+                    controller: scrollController,
+                    key: const PageStorageKey('library_scroll'),
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(640),
+                    physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        sliver: SliverGrid(
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: cols,
+                            childAspectRatio: 0.60,
+                            crossAxisSpacing: 12,
+                            mainAxisSpacing: 14,
                           ),
+                          delegate: SliverChildBuilderDelegate(
+                            (_, i) {
+                              final it = slice.items[i];
+                              return AnimePosterCard(
+                                item: it,
+                                onTap: () => onOpenAnime(
+                                  it.id,
+                                  it.categoryId,
+                                  title: it.title,
+                                  cover: it.cover,
+                                  coverFallback: it.coverFallback,
+                                ),
+                              );
+                            },
+                            childCount: slice.items.length,
+                          ),
+                        ),
+                      ),
                           if (slice.page < slice.totalPages)
                             SliverToBoxAdapter(
                               child: Padding(
@@ -572,9 +1068,14 @@ class _LibraryTab extends StatelessWidget {
 
 class _RankTab extends StatelessWidget {
   final SakuraAppState vm;
-  final void Function(int vid, int cid) onOpenAnime;
+  final ScrollController scrollController;
+  final OpenAnimeWithProgress onOpenAnime;
 
-  const _RankTab({required this.vm, required this.onOpenAnime});
+  const _RankTab({
+    required this.vm,
+    required this.scrollController,
+    required this.onOpenAnime,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -595,7 +1096,9 @@ class _RankTab extends StatelessWidget {
                       backgroundColor: SakuraColors.surface,
                       onRefresh: () => vm.ensureRankLoaded(forceRefresh: true),
                       child: ListView.separated(
+                        controller: scrollController,
                         key: const PageStorageKey('rank_scroll'),
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(640),
                         physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
                         padding: const EdgeInsets.all(14),
                         itemCount: vm.rankItems.length,
@@ -611,7 +1114,13 @@ class _RankTab extends StatelessWidget {
                           return MouseRegion(
                             cursor: SystemMouseCursors.click,
                             child: GestureDetector(
-                              onTap: () => onOpenAnime(r.id, r.categoryId),
+                              onTap: () => onOpenAnime(
+                                r.id,
+                                r.categoryId,
+                                title: r.title,
+                                cover: r.cover,
+                                coverFallback: r.coverFallback,
+                              ),
                               child: Container(
                                 padding: const EdgeInsets.all(10),
                                 decoration: BoxDecoration(color: SakuraColors.surface, borderRadius: BorderRadius.circular(12)),
@@ -625,7 +1134,7 @@ class _RankTab extends StatelessWidget {
                                         child: Stack(
                                           fit: StackFit.expand,
                                           children: [
-                                            SakuraCoverImage(url: r.cover, fallbackUrl: r.coverFallback),
+                                            SakuraCoverImage(url: r.cover, fallbackUrl: r.coverFallback, memCacheWidth: 260),
                                             Positioned(
                                               top: 0,
                                               left: 0,
@@ -698,7 +1207,7 @@ class _RankTab extends StatelessWidget {
 
 class _DiscoverTab extends StatelessWidget {
   final SakuraAppState vm;
-  final void Function(int vid, int cid) onOpenAnime;
+  final OpenAnimeWithProgress onOpenAnime;
   final ValueChanged<int> onOpenTopic;
   final ValueChanged<int> onOpenNews;
 
@@ -759,6 +1268,7 @@ class _DiscoverTab extends StatelessWidget {
                           onRefresh: () => vm.ensureTodayLoaded(forceRefresh: true),
                           child: GridView.builder(
                             key: const PageStorageKey('today_scroll'),
+                            scrollCacheExtent: const ScrollCacheExtent.pixels(640),
                             physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
                             padding: const EdgeInsets.all(14),
                             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -770,7 +1280,16 @@ class _DiscoverTab extends StatelessWidget {
                             itemCount: vm.todayItems.length,
                             itemBuilder: (_, i) {
                               final it = vm.todayItems[i];
-                              return AnimePosterCard(item: it, onTap: () => onOpenAnime(it.id, it.categoryId));
+                              return AnimePosterCard(
+                                item: it,
+                                onTap: () => onOpenAnime(
+                                  it.id,
+                                  it.categoryId,
+                                  title: it.title,
+                                  cover: it.cover,
+                                  coverFallback: it.coverFallback,
+                                ),
+                              );
                             },
                           ),
                         ),
@@ -900,13 +1419,22 @@ class _SearchPageState extends State<SearchPage> {
     super.dispose();
   }
 
+  void _submitSearch(String raw) {
+    final q = raw.trim();
+    if (q.isEmpty) return;
+    FocusScope.of(context).unfocus();
+    UserLibraryStore.instance.addSearchHistory(q);
+    widget.appState.doSearch(q);
+  }
+
   @override
   Widget build(BuildContext context) {
     final vm = widget.appState;
     return ListenableBuilder(
-      listenable: vm,
+      listenable: Listenable.merge([vm, UserLibraryStore.instance]),
       builder: (_, __) {
         final res = vm.searchResult;
+        final recent = UserLibraryStore.instance.searchHistory;
         final hot = (vm.homeData?.hotKeywords.isNotEmpty == true)
             ? vm.homeData!.hotKeywords
             : const ['凡人修仙传', '吞噬星空', '斗破苍穹', '完美世界', '海贼王', '名侦探柯南', '鬼灭之刃', '仙逆'];
@@ -927,9 +1455,11 @@ class _SearchPageState extends State<SearchPage> {
                       Expanded(
                         child: TextField(
                           controller: _ctrl,
+                          autofocus: !isDesktopPlatform && widget.appState.searchQuery.isEmpty,
                           style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 14),
                           textInputAction: TextInputAction.search,
-                          onSubmitted: (v) => vm.doSearch(v),
+                          onChanged: (_) => setState(() {}),
+                          onSubmitted: _submitSearch,
                           decoration: InputDecoration(
                             hintText: '输入番剧名称（如 凡人修仙传 / 鬼灭）',
                             hintStyle: const TextStyle(color: SakuraColors.textSecondary, fontSize: 13),
@@ -943,6 +1473,7 @@ class _SearchPageState extends State<SearchPage> {
                                     onPressed: () {
                                       _ctrl.clear();
                                       vm.clearSearch();
+                                      setState(() {});
                                     },
                                     icon: const Icon(Icons.close, color: SakuraColors.textSecondary, size: 18),
                                   )
@@ -951,60 +1482,118 @@ class _SearchPageState extends State<SearchPage> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () => vm.doSearch(_ctrl.text),
+                        onPressed: () => _submitSearch(_ctrl.text),
                         child: const Text('搜索', style: TextStyle(color: SakuraColors.pink, fontWeight: FontWeight.bold)),
                       ),
                     ],
                   ),
                 ),
                 Expanded(
-                  child: res == null && !vm.searchLoading
-                      ? Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text('大家都在搜', style: TextStyle(color: SakuraColors.textPrimary, fontSize: 14, fontWeight: FontWeight.bold)),
-                              const SizedBox(height: 10),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: hot.map((kw) {
-                                  return MouseRegion(
-                                    cursor: SystemMouseCursors.click,
-                                    child: GestureDetector(
-                                      onTap: () {
-                                        _ctrl.text = kw;
-                                        vm.doSearch(kw);
-                                      },
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                                        decoration: BoxDecoration(color: SakuraColors.cardBg, borderRadius: BorderRadius.circular(16)),
-                                        child: Text(kw, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 12)),
+                  child: vm.searchLoading
+                      ? const ListCardSkeleton(count: 4)
+                      : vm.searchError != null
+                          ? CenterErrorView(message: vm.searchError!, onRetry: () => _submitSearch(_ctrl.text))
+                          : res == null
+                              ? SingleChildScrollView(
+                                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                                  padding: const EdgeInsets.all(14),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      if (recent.isNotEmpty) ...[
+                                        Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            const Text('最近搜索', style: TextStyle(color: SakuraColors.textPrimary, fontSize: 14, fontWeight: FontWeight.bold)),
+                                            TextButton.icon(
+                                              onPressed: UserLibraryStore.instance.clearSearchHistory,
+                                              style: TextButton.styleFrom(
+                                                foregroundColor: SakuraColors.textSecondary,
+                                                padding: const EdgeInsets.symmetric(horizontal: 6),
+                                                minimumSize: const Size(0, 28),
+                                              ),
+                                              icon: const Icon(Icons.delete_outline, size: 15),
+                                              label: const Text('清空', style: TextStyle(fontSize: 12)),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 8,
+                                          children: recent.map((kw) {
+                                            return Container(
+                                              decoration: BoxDecoration(
+                                                color: SakuraColors.surface,
+                                                borderRadius: BorderRadius.circular(16),
+                                                border: Border.all(color: SakuraColors.divider, width: 0.8),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  GestureDetector(
+                                                    onTap: () {
+                                                      _ctrl.text = kw;
+                                                      _submitSearch(kw);
+                                                    },
+                                                    child: Padding(
+                                                      padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+                                                      child: Text(kw, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 12)),
+                                                    ),
+                                                  ),
+                                                  GestureDetector(
+                                                    onTap: () => UserLibraryStore.instance.removeSearchHistory(kw),
+                                                    child: const Padding(
+                                                      padding: EdgeInsets.fromLTRB(2, 6, 8, 6),
+                                                      child: Icon(Icons.close, size: 13, color: SakuraColors.textSecondary),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                          }).toList(),
+                                        ),
+                                        const SizedBox(height: 18),
+                                      ],
+                                      const Text('大家都在搜', style: TextStyle(color: SakuraColors.textPrimary, fontSize: 14, fontWeight: FontWeight.bold)),
+                                      const SizedBox(height: 10),
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 8,
+                                        children: hot.map((kw) {
+                                          return MouseRegion(
+                                            cursor: SystemMouseCursors.click,
+                                            child: GestureDetector(
+                                              onTap: () {
+                                                _ctrl.text = kw;
+                                                _submitSearch(kw);
+                                              },
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                                                decoration: BoxDecoration(color: SakuraColors.cardBg, borderRadius: BorderRadius.circular(16)),
+                                                child: Text(kw, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 12)),
+                                              ),
+                                            ),
+                                          );
+                                        }).toList(),
                                       ),
-                                    ),
-                                  );
-                                }).toList(),
-                              ),
-                            ],
-                          ),
-                        )
-                      : vm.searchLoading
-                          ? const ListCardSkeleton(count: 4)
-                          : vm.searchError != null
-                              ? CenterErrorView(message: vm.searchError!, onRetry: () => vm.doSearch(_ctrl.text))
+                                    ],
+                                  ),
+                                )
                               : Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Padding(
                                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
                                       child: Text(
-                                        '共找到 ${res!.total} 部作品${res.elapsedMs != null ? ' · 耗时 ${res.elapsedMs}ms' : ''}',
+                                        '共找到 ${res.total} 部作品${res.elapsedMs != null ? ' · 耗时 ${res.elapsedMs}ms' : ''}',
                                         style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 12),
                                       ),
                                     ),
                                     Expanded(
                                       child: ListView.separated(
+                                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                                        scrollCacheExtent: const ScrollCacheExtent.pixels(640),
                                         padding: const EdgeInsets.all(14),
                                         itemCount: vm.searchItems.length + (res.page < res.totalPages ? 1 : 0),
                                         separatorBuilder: (_, __) => const SizedBox(height: 10),
@@ -1022,7 +1611,15 @@ class _SearchPageState extends State<SearchPage> {
                                             cursor: SystemMouseCursors.click,
                                             child: GestureDetector(
                                               onTap: () => Navigator.of(context).push(
-                                                adaptivePageRoute(PlayerDetailPage(vodId: it.id, categoryId: it.categoryId)),
+                                                adaptivePageRoute(
+                                                  PlayerDetailPage(
+                                                    vodId: it.id,
+                                                    categoryId: it.categoryId,
+                                                    initialTitle: it.title,
+                                                    initialCover: it.cover,
+                                                    initialCoverFallback: it.coverFallback,
+                                                  ),
+                                                ),
                                               ),
                                               child: Container(
                                                 padding: const EdgeInsets.all(10),
@@ -1034,7 +1631,7 @@ class _SearchPageState extends State<SearchPage> {
                                                       height: 112,
                                                       child: ClipRRect(
                                                         borderRadius: BorderRadius.circular(8),
-                                                        child: SakuraCoverImage(url: it.cover, fallbackUrl: it.coverFallback),
+                                                        child: SakuraCoverImage(url: it.cover, fallbackUrl: it.coverFallback, memCacheWidth: 260),
                                                       ),
                                                     ),
                                                     const SizedBox(width: 12),
@@ -1119,8 +1716,8 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
       ),
       body: _loading
           ? PosterGridSkeleton(crossAxisCount: cols)
-          : _error != null
-              ? CenterErrorView(message: _error!, onRetry: _load)
+          : (_error != null || _detail == null)
+              ? CenterErrorView(message: _error ?? '专题数据为空', onRetry: _load)
               : CustomScrollView(
                   slivers: [
                     if (_detail!.description.isNotEmpty)
@@ -1145,7 +1742,15 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
                             return AnimePosterCard(
                               item: it,
                               onTap: () => Navigator.of(context).push(
-                                adaptivePageRoute(PlayerDetailPage(vodId: it.id, categoryId: it.categoryId)),
+                                adaptivePageRoute(
+                                  PlayerDetailPage(
+                                    vodId: it.id,
+                                    categoryId: it.categoryId,
+                                    initialTitle: it.title,
+                                    initialCover: it.cover,
+                                    initialCoverFallback: it.coverFallback,
+                                  ),
+                                ),
                               ),
                             );
                           },
@@ -1202,8 +1807,8 @@ class _NewsDetailPageState extends State<NewsDetailPage> {
       ),
       body: _loading
           ? const ListCardSkeleton(count: 4)
-          : _error != null
-              ? CenterErrorView(message: _error!, onRetry: _load)
+          : (_error != null || _detail == null)
+              ? CenterErrorView(message: _error ?? '资讯数据为空', onRetry: _load)
               : ListView(
                   padding: const EdgeInsets.all(16),
                   children: [
@@ -1229,7 +1834,15 @@ class _NewsDetailPageState extends State<NewsDetailPage> {
                               child: AnimePosterCard(
                                 item: v,
                                 onTap: () => Navigator.of(context).push(
-                                  adaptivePageRoute(PlayerDetailPage(vodId: v.id, categoryId: v.categoryId)),
+                                  adaptivePageRoute(
+                                    PlayerDetailPage(
+                                      vodId: v.id,
+                                      categoryId: v.categoryId,
+                                      initialTitle: v.title,
+                                      initialCover: v.cover,
+                                      initialCoverFallback: v.coverFallback,
+                                    ),
+                                  ),
                                 ),
                               ),
                             );

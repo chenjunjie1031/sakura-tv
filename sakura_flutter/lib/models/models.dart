@@ -359,3 +359,307 @@ class NewsDetail {
     required this.mentionedVods,
   });
 }
+
+// =============================================================================
+// 追番（想看 / 在看 / 已看）与历史播放模型
+// =============================================================================
+
+enum FollowStatus {
+  watching('在看', '正在追更'),
+  want('想看', '加入想看'),
+  watched('已看', '已看完结');
+
+  final String label;
+  final String desc;
+  const FollowStatus(this.label, this.desc);
+
+  static FollowStatus fromName(String? raw) {
+    for (final v in FollowStatus.values) {
+      if (v.name == raw) return v;
+    }
+    return FollowStatus.watching;
+  }
+}
+
+class FollowAnimeItem {
+  final int vodId;
+  final int categoryId;
+  final String categoryName;
+  final String title;
+  final String cover;
+  final String coverFallback;
+  final String statusNote;
+  final String year;
+  final FollowStatus status;
+  final int followedAtMs;
+  final int updatedAtMs;
+
+  const FollowAnimeItem({
+    required this.vodId,
+    required this.categoryId,
+    this.categoryName = '',
+    required this.title,
+    this.cover = '',
+    this.coverFallback = '',
+    this.statusNote = '',
+    this.year = '',
+    this.status = FollowStatus.watching,
+    required this.followedAtMs,
+    required this.updatedAtMs,
+  });
+
+  String get key => '${vodId}_$categoryId';
+
+  FollowAnimeItem copyWith({
+    String? categoryName,
+    String? title,
+    String? cover,
+    String? coverFallback,
+    String? statusNote,
+    String? year,
+    FollowStatus? status,
+    int? followedAtMs,
+    int? updatedAtMs,
+  }) {
+    return FollowAnimeItem(
+      vodId: vodId,
+      categoryId: categoryId,
+      categoryName: categoryName ?? this.categoryName,
+      title: title ?? this.title,
+      cover: cover ?? this.cover,
+      coverFallback: coverFallback ?? this.coverFallback,
+      statusNote: statusNote ?? this.statusNote,
+      year: year ?? this.year,
+      status: status ?? this.status,
+      followedAtMs: followedAtMs ?? this.followedAtMs,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'vodId': vodId,
+        'categoryId': categoryId,
+        'categoryName': categoryName,
+        'title': title,
+        'cover': cover,
+        'coverFallback': coverFallback,
+        'statusNote': statusNote,
+        'year': year,
+        'status': status.name,
+        'followedAtMs': followedAtMs,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory FollowAnimeItem.fromJson(Map<String, dynamic> j) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return FollowAnimeItem(
+      vodId: (j['vodId'] as num?)?.toInt() ?? 0,
+      categoryId: (j['categoryId'] as num?)?.toInt() ?? 0,
+      categoryName: j['categoryName']?.toString() ?? '',
+      title: j['title']?.toString() ?? '',
+      cover: j['cover']?.toString() ?? '',
+      coverFallback: j['coverFallback']?.toString() ?? '',
+      statusNote: j['statusNote']?.toString() ?? '',
+      year: j['year']?.toString() ?? '',
+      status: FollowStatus.fromName(j['status']?.toString()),
+      followedAtMs: (j['followedAtMs'] as num?)?.toInt() ?? now,
+      updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? now,
+    );
+  }
+}
+
+class WatchHistoryItem {
+  final int vodId;
+  final int categoryId;
+  final String categoryName;
+  final String title;
+  final String cover;
+  final String coverFallback;
+  final int episodeId;
+  final String episodeName;
+  final int positionMs;
+  final int durationMs;
+  final int watchedAtMs;
+  final Map<String, int> episodeProgress;
+
+  const WatchHistoryItem({
+    required this.vodId,
+    required this.categoryId,
+    this.categoryName = '',
+    required this.title,
+    this.cover = '',
+    this.coverFallback = '',
+    required this.episodeId,
+    required this.episodeName,
+    required this.positionMs,
+    required this.durationMs,
+    required this.watchedAtMs,
+    this.episodeProgress = const {},
+  });
+
+  String get key => '${vodId}_$categoryId';
+
+  double get progressRatio {
+    if (durationMs <= 0) return 0.0;
+    return (positionMs / durationMs).clamp(0.0, 1.0);
+  }
+
+  int get progressPercent => (progressRatio * 100).round().clamp(0, 100);
+
+  bool get isFinished => durationMs > 0 && progressRatio >= 0.95;
+
+  WatchHistoryItem copyWith({
+    String? categoryName,
+    String? title,
+    String? cover,
+    String? coverFallback,
+    int? episodeId,
+    String? episodeName,
+    int? positionMs,
+    int? durationMs,
+    int? watchedAtMs,
+    Map<String, int>? episodeProgress,
+  }) {
+    return WatchHistoryItem(
+      vodId: vodId,
+      categoryId: categoryId,
+      categoryName: categoryName ?? this.categoryName,
+      title: title ?? this.title,
+      cover: cover ?? this.cover,
+      coverFallback: coverFallback ?? this.coverFallback,
+      episodeId: episodeId ?? this.episodeId,
+      episodeName: episodeName ?? this.episodeName,
+      positionMs: positionMs ?? this.positionMs,
+      durationMs: durationMs ?? this.durationMs,
+      watchedAtMs: watchedAtMs ?? this.watchedAtMs,
+      episodeProgress: episodeProgress ?? this.episodeProgress,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'vodId': vodId,
+        'categoryId': categoryId,
+        'categoryName': categoryName,
+        'title': title,
+        'cover': cover,
+        'coverFallback': coverFallback,
+        'episodeId': episodeId,
+        'episodeName': episodeName,
+        'positionMs': positionMs,
+        'durationMs': durationMs,
+        'watchedAtMs': watchedAtMs,
+        'episodeProgress': episodeProgress,
+      };
+
+  factory WatchHistoryItem.fromJson(Map<String, dynamic> j) {
+    final rawProg = j['episodeProgress'];
+    final progMap = <String, int>{};
+    if (rawProg is Map) {
+      for (final e in rawProg.entries) {
+        final v = (e.value as num?)?.toInt();
+        if (v != null && v >= 0) {
+          progMap[e.key.toString()] = v;
+        }
+      }
+    }
+    return WatchHistoryItem(
+      vodId: (j['vodId'] as num?)?.toInt() ?? 0,
+      categoryId: (j['categoryId'] as num?)?.toInt() ?? 0,
+      categoryName: j['categoryName']?.toString() ?? '',
+      title: j['title']?.toString() ?? '',
+      cover: j['cover']?.toString() ?? '',
+      coverFallback: j['coverFallback']?.toString() ?? '',
+      episodeId: (j['episodeId'] as num?)?.toInt() ?? 0,
+      episodeName: j['episodeName']?.toString() ?? '正片',
+      positionMs: (j['positionMs'] as num?)?.toInt() ?? 0,
+      durationMs: (j['durationMs'] as num?)?.toInt() ?? 0,
+      watchedAtMs: (j['watchedAtMs'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch,
+      episodeProgress: progMap,
+    );
+  }
+}
+
+/// 跨三端（Windows / Android / iOS）播放器持久化偏好：
+/// 首次安装默认关闭重负载画质增强（60帧插帧 / Anime4K 超分），
+/// 用户一旦在画质面板修改，立即持久化并成为后续默认配置。
+class PlayerPreferences {
+  final bool interpolationEnabled;
+  final InterpolationMode interpolationMode;
+  final Anime4kMode anime4kMode;
+  final int doubleTapStepSec;
+  final bool allowBackgroundAudio;
+
+  const PlayerPreferences({
+    this.interpolationEnabled = false,
+    this.interpolationMode = InterpolationMode.oversample,
+    this.anime4kMode = Anime4kMode.off,
+    this.doubleTapStepSec = 5,
+    this.allowBackgroundAudio = false,
+  });
+
+  PlayerPreferences copyWith({
+    bool? interpolationEnabled,
+    InterpolationMode? interpolationMode,
+    Anime4kMode? anime4kMode,
+    int? doubleTapStepSec,
+    bool? allowBackgroundAudio,
+  }) {
+    return PlayerPreferences(
+      interpolationEnabled: interpolationEnabled ?? this.interpolationEnabled,
+      interpolationMode: interpolationMode ?? this.interpolationMode,
+      anime4kMode: anime4kMode ?? this.anime4kMode,
+      doubleTapStepSec: doubleTapStepSec ?? this.doubleTapStepSec,
+      allowBackgroundAudio: allowBackgroundAudio ?? this.allowBackgroundAudio,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'interpolationEnabled': interpolationEnabled,
+        'interpolationMode': interpolationMode.name,
+        'anime4kMode': anime4kMode.name,
+        'doubleTapStepSec': doubleTapStepSec,
+        'allowBackgroundAudio': allowBackgroundAudio,
+      };
+
+  factory PlayerPreferences.fromJson(Map<String, dynamic> j) {
+    final rawInterpMode = j['interpolationMode']?.toString();
+    final interpMode = InterpolationMode.values.firstWhere(
+      (e) => e.name == rawInterpMode,
+      orElse: () => InterpolationMode.oversample,
+    );
+    final rawA4k = j['anime4kMode']?.toString();
+    final a4kMode = Anime4kMode.values.firstWhere(
+      (e) => e.name == rawA4k,
+      orElse: () => Anime4kMode.off,
+    );
+    final rawStep = (j['doubleTapStepSec'] as num?)?.toInt() ?? 5;
+    const validSteps = [5, 10, 15, 30];
+    final step = validSteps.contains(rawStep) ? rawStep : 5;
+    return PlayerPreferences(
+      interpolationEnabled: j['interpolationEnabled'] == true,
+      interpolationMode: interpMode,
+      anime4kMode: a4kMode,
+      doubleTapStepSec: step,
+      allowBackgroundAudio: j['allowBackgroundAudio'] == true,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PlayerPreferences &&
+          other.interpolationEnabled == interpolationEnabled &&
+          other.interpolationMode == interpolationMode &&
+          other.anime4kMode == anime4kMode &&
+          other.doubleTapStepSec == doubleTapStepSec &&
+          other.allowBackgroundAudio == allowBackgroundAudio;
+
+  @override
+  int get hashCode => Object.hash(
+        interpolationEnabled,
+        interpolationMode,
+        anime4kMode,
+        doubleTapStepSec,
+        allowBackgroundAudio,
+      );
+}

@@ -22,9 +22,13 @@ class GuardHttpClient {
 
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 45)
+    ..maxConnectionsPerHost = 12
+    ..autoUncompress = true
     ..badCertificateCallback = (cert, host, port) => true;
 
   final Map<String, String> _cookies = {};
+  String _solvedGuard = '';
   Future<void>? _solvingFuture;
 
   static final RegExp _powRegex = RegExp(
@@ -42,20 +46,41 @@ class GuardHttpClient {
     final uri = Uri.parse(fullUrl);
     final isSiteHost = uri.host.contains('yhdmtv.');
 
-    var res = await _rawGet(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
+    if (isSiteHost && _solvingFuture != null) {
+      await _solvingFuture;
+    }
+
+    var (res, setCookies) = await _rawGet(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
     if (!isSiteHost) return res;
 
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < 3; attempt++) {
       if (!res.body.contains('/_guard/auto.js')) {
+        _mergeNormalCookies(setCookies);
         return res;
       }
-      await _solveChallengeLocked(res.body);
-      res = await _rawGet(uri, isSiteHost: true, accept: accept, referer: referer);
+      await _solveChallengeLocked(res.body, setCookies);
+      final next = await _rawGet(uri, isSiteHost: true, accept: accept, referer: referer);
+      res = next.$1;
+      setCookies = next.$2;
+    }
+    if (!res.body.contains('/_guard/auto.js')) {
+      _mergeNormalCookies(setCookies);
     }
     return res;
   }
 
-  Future<GuardResponse> _rawGet(
+  void _mergeNormalCookies(Map<String, String> setCookies) {
+    if (_solvingFuture != null || setCookies.isEmpty) return;
+    for (final entry in setCookies.entries) {
+      // 已过盾配对完成的 guard 不被并发普通响应轻易覆盖
+      if (entry.key == 'guard' && _solvedGuard.isNotEmpty && _cookies['guard'] == _solvedGuard) {
+        continue;
+      }
+      _cookies[entry.key] = entry.value;
+    }
+  }
+
+  Future<(GuardResponse, Map<String, String>)> _rawGet(
     Uri uri, {
     required bool isSiteHost,
     required String accept,
@@ -65,6 +90,7 @@ class GuardHttpClient {
     req.headers.set(HttpHeaders.userAgentHeader, SiteConstants.userAgent);
     req.headers.set(HttpHeaders.acceptHeader, accept);
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'zh-CN,zh;q=0.9');
+    req.headers.set(HttpHeaders.acceptEncodingHeader, 'gzip');
     if (referer != null) {
       if (referer.isNotEmpty) req.headers.set(HttpHeaders.refererHeader, referer);
     } else if (isSiteHost) {
@@ -76,11 +102,12 @@ class GuardHttpClient {
     }
 
     final resp = await req.close().timeout(const Duration(seconds: 25));
+    final setCookies = <String, String>{};
     if (isSiteHost) {
       for (final c in resp.cookies) {
         if (c.value.isEmpty) continue;
         if (c.name == 'guard' && c.value.length < 13) continue;
-        _cookies[c.name] = c.value;
+        setCookies[c.name] = c.value;
       }
     }
     final bytes = await resp.fold<BytesBuilder>(
@@ -88,10 +115,10 @@ class GuardHttpClient {
       (b, chunk) => b..add(chunk),
     );
     final body = utf8.decode(bytes.takeBytes(), allowMalformed: true);
-    return GuardResponse(resp.statusCode, body);
+    return (GuardResponse(resp.statusCode, body), setCookies);
   }
 
-  Future<void> _solveChallengeLocked(String html) async {
+  Future<void> _solveChallengeLocked(String html, Map<String, String> setCookies) async {
     if (_solvingFuture != null) {
       await _solvingFuture;
       return;
@@ -99,20 +126,32 @@ class GuardHttpClient {
     final completer = Completer<void>();
     _solvingFuture = completer.future;
     try {
-      final guard = _cookies['guard'];
+      for (final entry in setCookies.entries) {
+        if (entry.key != 'guard') {
+          _cookies[entry.key] = entry.value;
+        }
+      }
+      final guard = setCookies['guard'] ?? _cookies['guard'];
       if (guard != null && guard.length >= 13) {
-        _cookies['guardret'] = _computeGuardret(guard);
+        final guardret = _computeGuardret(guard);
+        String? guardpow = _cookies['guardpow'];
         final m = _powRegex.firstMatch(html);
         if (m != null) {
           final seed = m.group(1)!;
           final challenge = m.group(2)!;
           final bits = int.parse(m.group(3)!);
-          final existing = _cookies['guardpow'];
-          if (challenge.isEmpty || existing == null || !existing.startsWith('$challenge.')) {
+          if (challenge.isEmpty || guardpow == null || !guardpow.startsWith('$challenge.')) {
             final nonce = await Isolate.run(() => _solvePowSync(seed, challenge, bits));
-            _cookies['guardpow'] = challenge.isNotEmpty ? '$challenge.$nonce' : '$nonce';
+            guardpow = challenge.isNotEmpty ? '$challenge.$nonce' : '$nonce';
           }
         }
+        // 原子写入同一套配对的 guard / guardret / guardpow，杜绝并发错配
+        _cookies['guard'] = guard;
+        _cookies['guardret'] = guardret;
+        if (guardpow != null && guardpow.isNotEmpty) {
+          _cookies['guardpow'] = guardpow;
+        }
+        _solvedGuard = guard;
       }
     } finally {
       _solvingFuture = null;

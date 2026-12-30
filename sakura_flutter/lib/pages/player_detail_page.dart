@@ -1,11 +1,16 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../models/models.dart';
 import '../services/anime4k_shaders.dart';
+import '../services/desktop_window_bridge.dart';
 import '../services/local_hls_proxy.dart';
+import '../services/mobile_device_bridge.dart';
+import '../services/user_library_store.dart';
 import '../services/yhdmtv_repository.dart';
 import '../widgets/bili_player.dart';
 import '../widgets/sakura_widgets.dart';
@@ -17,20 +22,30 @@ class PlayerDetailPage extends StatefulWidget {
   final int vodId;
   final int categoryId;
   final int initialEpisodeId;
+  final int? initialPositionMs;
+  final String initialTitle;
+  final String initialCover;
+  final String initialCoverFallback;
 
   const PlayerDetailPage({
     super.key,
     required this.vodId,
     required this.categoryId,
     this.initialEpisodeId = 0,
+    this.initialPositionMs,
+    this.initialTitle = '',
+    this.initialCover = '',
+    this.initialCoverFallback = '',
   });
 
   @override
   State<PlayerDetailPage> createState() => _PlayerDetailPageState();
 }
 
-class _PlayerDetailPageState extends State<PlayerDetailPage> {
+class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBindingObserver {
   final _repo = YhdmtvRepository.instance;
+  final _userStore = UserLibraryStore.instance;
+  final GlobalKey _playerWidgetKey = GlobalKey();
 
   late final Player _player;
   late final VideoController _videoController;
@@ -50,13 +65,16 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
   String _playStatusMsg = '正在解析播放线路...';
   String? _playFailedBanner;
   int _currentSourceIdx = 0;
-  bool _isFullscreen = false;
+  bool _isTheaterMode = false; // 软件/窗口内全屏（YouTube 剧场模式）
+  bool _isFullscreen = false; // 真正的显示器独占视频全屏
+  bool _isPlayerLocked = false; // 移动端全屏防误触锁屏状态
 
-  // Windows/Android 默认开启 60 帧平滑插帧 + 轻量 Anime4K；
-  // iOS 默认走 VideoToolbox 原生硬解直通，规避 OpenGL ES 着色器与精简 libmpv 滤镜兼容问题
+  // 跨三端画质增强与交互偏好：首次默认关闭，用户修改后自动持久化并作为后续默认配置
   late bool _interpolationEnabled;
-  InterpolationMode _interpolationMode = InterpolationMode.oversample;
+  late InterpolationMode _interpolationMode;
   late Anime4kMode _anime4kMode;
+  late int _doubleTapStepSec;
+  late bool _allowBackgroundAudio;
   double _sourceFps = 0.0;
 
   // 代际号、看门狗、初始化屏障、直连兜底与首帧精准续播位置
@@ -65,24 +83,116 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
   bool _currentSourceUsingProxy = true;
   String _lastMpvError = '';
   Duration? _pendingResumePos;
+  bool _pendingResumeShowBanner = false;
+  String? _resumeBannerText;
+  Timer? _resumeBannerTimer;
   Timer? _loadWatchdog;
+  int _lastHistoryRecordMs = 0;
   late final Future<void> _playerInitFuture;
 
   @override
   void initState() {
     super.initState();
-    _currentEpisodeId = widget.initialEpisodeId;
-    _interpolationEnabled = !Platform.isIOS;
-    _anime4kMode = Platform.isIOS ? Anime4kMode.off : Anime4kMode.fastA;
+    // 自动匹配本地历史记录：若未指定具体集数，则自动续播上次观看的那一集与时间点
+    final existingHist = _userStore.getHistory(widget.vodId, widget.categoryId);
+    if (widget.initialEpisodeId > 0) {
+      _currentEpisodeId = widget.initialEpisodeId;
+    } else if (existingHist != null && existingHist.episodeId > 0) {
+      _currentEpisodeId = existingHist.episodeId;
+    } else {
+      _currentEpisodeId = 0;
+    }
+
+    int? autoResumeMs = widget.initialPositionMs;
+    if (autoResumeMs == null && existingHist != null) {
+      if (_currentEpisodeId == 0 || _currentEpisodeId == existingHist.episodeId) {
+        if (!existingHist.isFinished && existingHist.positionMs >= 3000) {
+          autoResumeMs = existingHist.positionMs;
+        }
+      } else {
+        final epPos = _userStore.getEpisodePositionMs(widget.vodId, widget.categoryId, _currentEpisodeId);
+        if (epPos != null && epPos >= 5000) {
+          autoResumeMs = epPos;
+        }
+      }
+    }
+    if (autoResumeMs != null && autoResumeMs >= 3000) {
+      _pendingResumePos = Duration(milliseconds: autoResumeMs);
+      _pendingResumeShowBanner = true;
+    }
+
+    final savedPrefs = _userStore.playerPrefs;
+    _interpolationEnabled = Platform.isAndroid && savedPrefs.interpolationEnabled;
+    _interpolationMode = savedPrefs.interpolationMode;
+    _anime4kMode = savedPrefs.anime4kMode;
+    _doubleTapStepSec = savedPrefs.doubleTapStepSec;
+    _allowBackgroundAudio = savedPrefs.allowBackgroundAudio;
     _player = Player(
       configuration: PlayerConfiguration(
-        bufferSize: Platform.isIOS ? 32 * 1024 * 1024 : 48 * 1024 * 1024,
+        bufferSize: Platform.isIOS ? 28 * 1024 * 1024 : (Platform.isAndroid ? 36 * 1024 * 1024 : 48 * 1024 * 1024),
       ),
     );
     _videoController = VideoController(_player);
 
+    WidgetsBinding.instance.addObserver(this);
     _playerInitFuture = _initPlayerConfigAndListeners();
+    DesktopWindowBridge.instance.addOnHiddenToTrayListener(_onWindowHiddenToTray);
     _reloadAll();
+  }
+
+  void _savePlayerPrefs() {
+    _userStore.updatePlayerPreferences(
+      PlayerPreferences(
+        interpolationEnabled: _interpolationEnabled,
+        interpolationMode: _interpolationMode,
+        anime4kMode: _anime4kMode,
+        doubleTapStepSec: _doubleTapStepSec,
+        allowBackgroundAudio: _allowBackgroundAudio,
+      ),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (isDesktopPlatform) return;
+    if (state == AppLifecycleState.inactive) {
+      // iOS 上滑多任务/锁屏瞬间即落盘进度，防止被挂起丢失
+      _persistWatchProgress(immediate: true);
+      unawaited(_userStore.flush());
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _persistWatchProgress(immediate: true);
+      unawaited(_userStore.flush());
+      MobileDeviceBridge.instance.setKeepScreenOn(false);
+      MobileDeviceBridge.instance.resetBrightness();
+      if (!_allowBackgroundAudio && _player.state.playing) {
+        _player.pause();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (Platform.isIOS) {
+        unawaited(LocalHlsProxy.instance.ensureStarted());
+      }
+      if (_player.state.playing) {
+        MobileDeviceBridge.instance.setKeepScreenOn(true);
+      }
+    }
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    super.didHaveMemoryPressure();
+    PaintingBinding.instance.imageCache.clear();
+    LocalHlsProxy.instance.handleMemoryPressure();
+  }
+
+  void _onWindowHiddenToTray() {
+    _persistWatchProgress(immediate: true);
+    if (_player.state.playing) {
+      _player.pause();
+    }
+    if (mounted && _isFullscreen) {
+      setState(() => _isFullscreen = false);
+    }
   }
 
   Future<void> _initPlayerConfigAndListeners() async {
@@ -113,36 +223,57 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
       } catch (_) {}
     }
 
-    _subs.add(_player.stream.playing.listen((playing) {
-      if (playing && mounted) {
-        _loadWatchdog?.cancel();
-        _currentFileReady = true;
-        if (_playStatusMsg.isNotEmpty || _playFailedBanner != null) {
-          setState(() {
-            _playStatusMsg = '';
-            _playFailedBanner = null;
-          });
+    void markPlaybackReady() {
+      _loadWatchdog?.cancel();
+      _currentFileReady = true;
+      if (mounted && (_playStatusMsg.isNotEmpty || _playFailedBanner != null)) {
+        setState(() {
+          _playStatusMsg = '';
+          _playFailedBanner = null;
+        });
+      }
+    }
+
+    _subs.add(_player.stream.position.listen((pos) {
+      if (pos.inMilliseconds > 150 && mounted) {
+        markPlaybackReady();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (now - _lastHistoryRecordMs >= 5000) {
+          _lastHistoryRecordMs = now;
+          _persistWatchProgress(immediate: false);
         }
+      }
+    }));
+
+    _subs.add(_player.stream.playing.listen((playing) {
+      if (!isDesktopPlatform) {
+        MobileDeviceBridge.instance.setKeepScreenOn(playing);
+      }
+      if (!playing && _currentFileReady) {
+        _persistWatchProgress(immediate: true);
+      }
+    }));
+
+    _subs.add(_player.stream.videoParams.listen((vp) {
+      if ((vp.dw ?? 0) > 0 && (vp.dh ?? 0) > 0 && mounted) {
+        markPlaybackReady();
       }
     }));
 
     _subs.add(_player.stream.duration.listen((dur) {
       if (dur.inMilliseconds > 0 && mounted) {
-        _loadWatchdog?.cancel();
-        _currentFileReady = true;
         final resume = _pendingResumePos;
         if (resume != null && resume.inSeconds > 1) {
           _pendingResumePos = null;
-          final clamped = resume < dur ? resume : Duration.zero;
+          final showBanner = _pendingResumeShowBanner;
+          _pendingResumeShowBanner = false;
+          final clamped = (resume < dur - const Duration(seconds: 2)) ? resume : Duration.zero;
           if (clamped > Duration.zero) {
             _player.seek(clamped);
+            if (showBanner) {
+              _showResumeBanner(clamped);
+            }
           }
-        }
-        if (_playStatusMsg.isNotEmpty || _playFailedBanner != null) {
-          setState(() {
-            _playStatusMsg = '';
-            _playFailedBanner = null;
-          });
         }
       }
     }));
@@ -156,12 +287,38 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
       }
     }));
 
-    // 仅针对真正的断流/打不开错误触发切源，忽略 vd 硬解降级、ad 重采样、可选滤镜等非致命日志
+    // 针对断流/打不开/滤镜失效错误自动恢复或切源，忽略 vd 硬解降级等非致命日志
     _subs.add(_player.stream.error.listen((err) {
       if (!mounted || err.isEmpty) return;
       _lastMpvError = err;
-      if (_currentFileReady) return;
       final lower = err.toLowerCase();
+      // 若滤镜或着色器报错，立刻自动降级回原生硬解并重试，避免黑屏踢轨
+      if (lower.contains('lavfi') ||
+          lower.contains('creating filter') ||
+          lower.contains('glsl') ||
+          lower.contains('shader')) {
+        if (_interpolationEnabled || _anime4kMode != Anime4kMode.off) {
+          setState(() {
+            _interpolationEnabled = false;
+            _anime4kMode = Anime4kMode.off;
+          });
+          _savePlayerPrefs();
+          applyMpvEnhancements(
+            _player,
+            interpolationEnabled: false,
+            interpolationMode: _interpolationMode,
+            anime4kMode: Anime4kMode.off,
+          );
+        }
+        if (!_currentFileReady) {
+          final p = _playState;
+          if (p != null) {
+            _playSourceAt(p, _currentSourceIdx, preservePosition: true, useProxy: _currentSourceUsingProxy);
+          }
+        }
+        return;
+      }
+      if (_currentFileReady) return;
       final isFatalOpenError = lower.contains('failed to open') ||
           lower.contains('failed to recognize') ||
           lower.contains('error loading') ||
@@ -181,13 +338,116 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    DesktopWindowBridge.instance.removeOnHiddenToTrayListener(_onWindowHiddenToTray);
+    if (_isFullscreen && Platform.isWindows) {
+      DesktopWindowBridge.instance.setNativeFullscreen(false);
+    }
+    if (!isDesktopPlatform) {
+      MobileDeviceBridge.instance.setKeepScreenOn(false);
+      MobileDeviceBridge.instance.resetBrightness();
+    }
+    _persistWatchProgress(immediate: true);
+    unawaited(_userStore.flush());
     _loadWatchdog?.cancel();
+    _resumeBannerTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
     LocalHlsProxy.instance.clearPrefetch();
     _player.dispose();
     super.dispose();
+  }
+
+  String get _effectiveTitle =>
+      (_detail?.title.isNotEmpty == true) ? _detail!.title : widget.initialTitle;
+
+  String get _effectiveCover =>
+      (_detail?.cover.isNotEmpty == true) ? _detail!.cover : widget.initialCover;
+
+  String get _effectiveCoverFallback =>
+      (_detail?.coverFallback.isNotEmpty == true) ? _detail!.coverFallback : widget.initialCoverFallback;
+
+  void _showResumeBanner(Duration pos) {
+    final epName = _playState?.episodeName ?? '';
+    final timeStr = formatWatchTimeMs(pos.inMilliseconds);
+    final text = epName.isNotEmpty ? '已为您续播至 $epName $timeStr' : '已为您续播至 $timeStr';
+    _resumeBannerTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _resumeBannerText = text);
+    _resumeBannerTimer = Timer(const Duration(milliseconds: 5500), () {
+      if (mounted) setState(() => _resumeBannerText = null);
+    });
+  }
+
+  void _persistWatchProgress({required bool immediate}) {
+    final epId = _playState?.episodeId ?? _currentEpisodeId;
+    final epName = _playState?.episodeName ?? '';
+    if (epId <= 0 && epName.isEmpty) return;
+    final posMs = _player.state.position.inMilliseconds;
+    final durMs = _player.state.duration.inMilliseconds;
+    _userStore.recordWatchProgress(
+      vodId: widget.vodId,
+      categoryId: widget.categoryId,
+      categoryName: _detail?.categoryName ?? (SiteConstants.categoryMap[widget.categoryId] ?? ''),
+      title: _effectiveTitle,
+      cover: _effectiveCover,
+      coverFallback: _effectiveCoverFallback,
+      episodeId: epId,
+      episodeName: epName.isNotEmpty ? epName : '正片',
+      positionMs: posMs,
+      durationMs: durMs,
+      immediateFlush: immediate,
+    );
+  }
+
+  void _handleToggleFollow() {
+    final nowFollowed = _userStore.toggleFollow(
+      vodId: widget.vodId,
+      categoryId: widget.categoryId,
+      categoryName: _detail?.categoryName ?? (SiteConstants.categoryMap[widget.categoryId] ?? ''),
+      title: _effectiveTitle,
+      cover: _effectiveCover,
+      coverFallback: _effectiveCoverFallback,
+      statusNote: _detail?.statusNote ?? '',
+      year: _detail?.year ?? '',
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(nowFollowed ? '已加入追番（在看）' : '已取消追番'),
+          duration: const Duration(milliseconds: 1600),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: SakuraColors.cardBg,
+        ),
+      );
+  }
+
+  void _handleSetFollowStatus(FollowStatus status) {
+    _userStore.setFollowStatus(
+      vodId: widget.vodId,
+      categoryId: widget.categoryId,
+      status: status,
+      categoryName: _detail?.categoryName ?? (SiteConstants.categoryMap[widget.categoryId] ?? ''),
+      title: _effectiveTitle,
+      cover: _effectiveCover,
+      coverFallback: _effectiveCoverFallback,
+      statusNote: _detail?.statusNote ?? '',
+      year: _detail?.year ?? '',
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('追番状态已更新为「${status.label}」'),
+          duration: const Duration(milliseconds: 1600),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: SakuraColors.cardBg,
+        ),
+      );
   }
 
   List<EpisodeItem> get _activeLineEpisodes {
@@ -207,7 +467,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
 
   void _reloadAll() {
     _loadDetail();
-    _loadEpisode(widget.initialEpisodeId);
+    _loadEpisode(_currentEpisodeId, isInitialLoad: true);
   }
 
   Future<void> _loadDetail() async {
@@ -218,10 +478,12 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     try {
       final d = await _repo.getDetail(widget.vodId, widget.categoryId);
       if (!mounted) return;
+      _userStore.syncFollowMetadata(d);
       setState(() {
         _detail = d;
         _detailLoading = false;
       });
+      _persistWatchProgress(immediate: false);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -231,12 +493,28 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     }
   }
 
-  Future<void> _loadEpisode(int epId) async {
+  Future<void> _loadEpisode(int epId, {bool isInitialLoad = false}) async {
+    if (!isInitialLoad && _currentFileReady) {
+      _persistWatchProgress(immediate: true);
+    }
     final gen = ++_loadGen;
     _loadWatchdog?.cancel();
+    Duration? resumeForEp;
+    bool showBanner = false;
+    if (isInitialLoad) {
+      resumeForEp = _pendingResumePos;
+      showBanner = _pendingResumeShowBanner;
+    } else if (epId > 0) {
+      final savedMs = _userStore.getEpisodePositionMs(widget.vodId, widget.categoryId, epId);
+      if (savedMs != null && savedMs >= 5000) {
+        resumeForEp = Duration(milliseconds: savedMs);
+        showBanner = true;
+      }
+    }
     setState(() {
       _playLoading = true;
       _playFailedBanner = null;
+      _resumeBannerText = null;
       _currentEpisodeId = epId;
       _playStatusMsg = '正在解析播放源...';
     });
@@ -248,13 +526,33 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
         _currentEpisodeId = resolved.episodeId;
         _playLoading = false;
       });
+      // 解析成功即登记历史记录，即使马上退出也不会丢集数
+      _userStore.recordWatchProgress(
+        vodId: widget.vodId,
+        categoryId: widget.categoryId,
+        categoryName: _detail?.categoryName ?? (SiteConstants.categoryMap[widget.categoryId] ?? ''),
+        title: _effectiveTitle,
+        cover: _effectiveCover,
+        coverFallback: _effectiveCoverFallback,
+        episodeId: resolved.episodeId,
+        episodeName: resolved.episodeName,
+        positionMs: resumeForEp?.inMilliseconds ?? 0,
+        durationMs: 0,
+        immediateFlush: false,
+      );
       if (resolved.sources.isEmpty) {
         setState(() {
           _playFailedBanner = '该集暂无可用播放线路';
           _playStatusMsg = '';
         });
       } else {
-        await _playSourceAt(resolved, 0, preservePosition: false);
+        await _playSourceAt(
+          resolved,
+          0,
+          preservePosition: false,
+          overrideResumePos: resumeForEp,
+          showResumeBanner: showBanner,
+        );
       }
     } catch (e) {
       if (!mounted || gen != _loadGen) return;
@@ -271,6 +569,8 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     int idx, {
     required bool preservePosition,
     bool useProxy = true,
+    Duration? overrideResumePos,
+    bool showResumeBanner = false,
   }) async {
     if (idx < 0 || idx >= resolved.sources.length) {
       final errDetail = _lastMpvError.isNotEmpty ? ' ($_lastMpvError)' : '';
@@ -282,7 +582,8 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     }
     final gen = ++_loadGen;
     _loadWatchdog?.cancel();
-    _pendingResumePos = preservePosition ? _player.state.position : null;
+    _pendingResumePos = overrideResumePos ?? (preservePosition ? _player.state.position : null);
+    _pendingResumeShowBanner = overrideResumePos != null && showResumeBanner;
     _currentSourceUsingProxy = useProxy;
     _lastMpvError = '';
     final src = resolved.sources[idx];
@@ -346,62 +647,130 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
     }
   }
 
-  void _openAnotherAnime(int vid, int cid) {
-    _player.pause();
-    Navigator.of(context).push(
-      adaptivePageRoute(PlayerDetailPage(vodId: vid, categoryId: cid)),
+  void _openAnotherAnime(AnimeCard rel) {
+    _persistWatchProgress(immediate: true);
+    unawaited(_userStore.flush());
+    unawaited(_player.stop());
+    // 使用 pushReplacement 替换当前播放页：
+    // 1. 无论连续点多少部相关推荐，返回键只需退一层即可回到搜索页/首页，绝不会出现连退两层/多层；
+    // 2. 立即释放旧的 libmpv Player 实例与显存纹理，防止移动端堆叠多个解码器导致 OOM。
+    Navigator.of(context).pushReplacement(
+      adaptivePageRoute(
+        PlayerDetailPage(
+          vodId: rel.id,
+          categoryId: rel.categoryId,
+          initialTitle: rel.title,
+          initialCover: rel.cover,
+          initialCoverFallback: rel.coverFallback,
+        ),
+      ),
     );
   }
 
+  void _toggleTheaterMode() {
+    setState(() {
+      if (_isFullscreen) {
+        // 从显示器真全屏切回软件窗口全屏（剧场模式）
+        _isFullscreen = false;
+        _isTheaterMode = true;
+      } else {
+        _isTheaterMode = !_isTheaterMode;
+      }
+    });
+  }
+
+  void _toggleFullscreen() {
+    setState(() => _isFullscreen = !_isFullscreen);
+  }
+
   Widget _buildPlayerWidget() {
-    return BiliMediaKitPlayer(
-      player: _player,
-      videoController: _videoController,
-      title: _detail?.title ?? '',
-      episodeName: _playState?.episodeName ?? '',
-      statusText: _playStatusMsg,
-      isLoading: _playLoading,
-      isFullscreen: _isFullscreen,
-      episodes: _activeLineEpisodes,
-      currentEpisodeId: _currentEpisodeId,
-      sources: _playState?.sources ?? const [],
-      currentSourceIdx: _currentSourceIdx,
-      hasNextEpisode: (_nextEpisodeId ?? 0) > 0,
-      interpolationEnabled: _interpolationEnabled,
-      interpolationMode: _interpolationMode,
-      anime4kMode: _anime4kMode,
-      sourceFps: _sourceFps,
-      onToggleFullscreen: () => setState(() => _isFullscreen = !_isFullscreen),
-      onBack: () => Navigator.of(context).maybePop(),
-      onSelectEpisode: _loadEpisode,
-      onNextEpisode: () {
-        final nextId = _nextEpisodeId;
-        if (nextId != null && nextId > 0) _loadEpisode(nextId);
-      },
-      onSelectSource: (idx) {
-        final p = _playState;
-        if (p != null) _playSourceAt(p, idx, preservePosition: true);
-      },
-      onReload: () => _loadEpisode(_currentEpisodeId),
-      onChangeInterpolation: (enabled, mode) {
-        setState(() {
-          _interpolationEnabled = enabled;
-          _interpolationMode = mode;
-        });
-        applyMpvEnhancements(
-          _player,
-          interpolationEnabled: enabled,
-          interpolationMode: mode,
-          anime4kMode: _anime4kMode,
-        );
-      },
-      onChangeAnime4k: (mode) {
-        setState(() => _anime4kMode = mode);
-        applyMpvEnhancements(
-          _player,
+    return ListenableBuilder(
+      key: _playerWidgetKey,
+      listenable: _userStore,
+      builder: (_, __) {
+        final followed = _userStore.isFollowed(widget.vodId, widget.categoryId);
+        return BiliMediaKitPlayer(
+          player: _player,
+          videoController: _videoController,
+          title: _effectiveTitle,
+          episodeName: _playState?.episodeName ?? '',
+          statusText: _playStatusMsg,
+          isLoading: _playLoading,
+          isFullscreen: _isFullscreen,
+          isTheaterMode: _isTheaterMode,
+          episodes: _activeLineEpisodes,
+          currentEpisodeId: _currentEpisodeId,
+          sources: _playState?.sources ?? const [],
+          currentSourceIdx: _currentSourceIdx,
+          hasNextEpisode: (_nextEpisodeId ?? 0) > 0,
           interpolationEnabled: _interpolationEnabled,
           interpolationMode: _interpolationMode,
-          anime4kMode: mode,
+          anime4kMode: _anime4kMode,
+          sourceFps: _sourceFps,
+          isFollowed: followed,
+          resumeBannerText: _resumeBannerText,
+          doubleTapStepSec: _doubleTapStepSec,
+          allowBackgroundAudio: _allowBackgroundAudio,
+          onToggleFullscreen: _toggleFullscreen,
+          onToggleTheaterMode: isDesktopPlatform ? _toggleTheaterMode : null,
+          onBack: () => Navigator.of(context).maybePop(),
+          onSelectEpisode: _loadEpisode,
+          onNextEpisode: () {
+            final nextId = _nextEpisodeId;
+            if (nextId != null && nextId > 0) _loadEpisode(nextId);
+          },
+          onSelectSource: (idx) {
+            final p = _playState;
+            if (p != null) _playSourceAt(p, idx, preservePosition: true);
+          },
+          onReload: () => _loadEpisode(_currentEpisodeId),
+          onToggleFollow: _handleToggleFollow,
+          onRestartFromBeginning: () {
+            _resumeBannerTimer?.cancel();
+            setState(() => _resumeBannerText = null);
+            _player.seek(Duration.zero);
+            _persistWatchProgress(immediate: true);
+          },
+          onDismissResumeBanner: () {
+            _resumeBannerTimer?.cancel();
+            setState(() => _resumeBannerText = null);
+          },
+          onChangeInterpolation: (enabled, mode) {
+            setState(() {
+              _interpolationEnabled = enabled;
+              _interpolationMode = mode;
+            });
+            _savePlayerPrefs();
+            applyMpvEnhancements(
+              _player,
+              interpolationEnabled: enabled,
+              interpolationMode: mode,
+              anime4kMode: _anime4kMode,
+            );
+          },
+          onChangeAnime4k: (mode) {
+            setState(() => _anime4kMode = mode);
+            _savePlayerPrefs();
+            applyMpvEnhancements(
+              _player,
+              interpolationEnabled: _interpolationEnabled,
+              interpolationMode: _interpolationMode,
+              anime4kMode: mode,
+            );
+          },
+          onChangeDoubleTapStep: (sec) {
+            setState(() => _doubleTapStepSec = sec);
+            _savePlayerPrefs();
+          },
+          onChangeAllowBackgroundAudio: (allow) {
+            setState(() => _allowBackgroundAudio = allow);
+            _savePlayerPrefs();
+          },
+          onLockChanged: (locked) {
+            if (mounted && _isPlayerLocked != locked) {
+              setState(() => _isPlayerLocked = locked);
+            }
+          },
         );
       },
     );
@@ -419,9 +788,11 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
         ? const <EpisodeItem>[]
         : (_reverseOrder ? lines[safeIdx].episodes.reversed.toList() : lines[safeIdx].episodes);
 
-    return ListView(
-      physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(14),
+    return RepaintBoundary(
+      child: ListView(
+        scrollCacheExtent: const ScrollCacheExtent.pixels(480),
+        physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(14),
       children: [
         if (_playFailedBanner != null)
           Container(
@@ -448,9 +819,76 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
             ),
           ),
 
-        // 标题与标签
-        Text(d.title, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 18, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 8),
+        // 封面缩略图 + 标题 + 评分 + B 站同款立体追番按钮
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (d.cover.isNotEmpty) ...[
+              Container(
+                width: 56,
+                height: 76,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: SakuraColors.divider, width: 1),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(7),
+                  child: SakuraCoverImage(
+                    url: d.cover,
+                    fallbackUrl: d.coverFallback,
+                    memCacheWidth: 200,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 11),
+            ],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    d.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 17, fontWeight: FontWeight.w800, height: 1.25),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      ListenableBuilder(
+                        listenable: _userStore,
+                        builder: (_, __) => _buildFollowActionButton(),
+                      ),
+                      if (d.doubanScore.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: const Color(0x22FFB84D),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0x55FFB84D), width: 0.8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.star_rounded, color: SakuraColors.gold, size: 13),
+                              const SizedBox(width: 2),
+                              Text(
+                                d.doubanScore,
+                                style: const TextStyle(color: SakuraColors.gold, fontSize: 11, fontWeight: FontWeight.bold),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
         Wrap(
           spacing: 6,
           runSpacing: 6,
@@ -460,11 +898,14 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
               d.year,
               d.region,
               d.statusNote,
-              if (d.doubanScore.isNotEmpty) '豆瓣 ${d.doubanScore}',
             ].where((e) => e.isNotEmpty))
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(color: SakuraColors.cardBg, borderRadius: BorderRadius.circular(4)),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: SakuraColors.cardBg,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: SakuraColors.divider, width: 0.7),
+                ),
                 child: Text(label, style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 11)),
               ),
           ],
@@ -553,46 +994,52 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
                 icon: const Icon(Icons.swap_vert, size: 16, color: SakuraColors.textSecondary),
                 label: Text(_reverseOrder ? '倒序' : '正序', style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 12)),
               ),
+              if (!isDesktopSplit && eps.length > 12)
+                TextButton(
+                  onPressed: () => _openAllEpisodesSheet(lines),
+                  style: TextButton.styleFrom(
+                    foregroundColor: SakuraColors.pink,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 32),
+                  ),
+                  child: Text('全部 ${eps.length} 集 >', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                ),
             ],
           ),
           const SizedBox(height: 8),
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: isDesktopSplit ? 3 : 4,
-              crossAxisSpacing: 8,
-              mainAxisSpacing: 8,
-              childAspectRatio: 2.35,
-            ),
-            itemCount: eps.length,
-            itemBuilder: (_, i) {
-              final ep = eps[i];
-              final playing = ep.episodeId == _currentEpisodeId;
-              return MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  onTap: () => _loadEpisode(ep.episodeId),
-                  child: Container(
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    decoration: BoxDecoration(
-                      color: playing ? SakuraColors.pinkSoft : SakuraColors.cardBg,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: playing ? SakuraColors.pink : Colors.transparent),
-                    ),
-                    child: Text(
-                      ep.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: playing ? SakuraColors.pink : SakuraColors.textPrimary,
-                        fontSize: 12,
-                        fontWeight: playing ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
+          ListenableBuilder(
+            listenable: _userStore,
+            builder: (_, __) {
+              // 移动端大集数番剧（>12集）采用 B 站式横向单行选集条 + 全部选集底抽屉，避免把相关推荐挤出几十屏且 0 卡顿
+              if (!isDesktopSplit && eps.length > 12) {
+                return SizedBox(
+                  height: 44,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
+                    itemCount: eps.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (_, i) {
+                      final ep = eps[i];
+                      return SizedBox(
+                        width: 88,
+                        child: _buildEpisodeTile(ep),
+                      );
+                    },
                   ),
+                );
+              }
+              return GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: isDesktopSplit ? 3 : 4,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  childAspectRatio: 2.35,
                 ),
+                itemCount: eps.length,
+                itemBuilder: (_, i) => _buildEpisodeTile(eps[i]),
               );
             },
           ),
@@ -607,6 +1054,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
             height: 182,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(360),
               itemCount: d.related.length,
               separatorBuilder: (_, __) => const SizedBox(width: 10),
               itemBuilder: (_, i) {
@@ -615,31 +1063,324 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> {
                   width: 108,
                   child: AnimePosterCard(
                     item: rel,
-                    onTap: () => _openAnotherAnime(rel.id, rel.categoryId),
+                    onTap: () => _openAnotherAnime(rel),
                   ),
                 );
               },
             ),
           ),
         ],
+        SizedBox(height: isDesktopSplit ? 16 : (16 + MediaQuery.paddingOf(context).bottom)),
       ],
+      ),
+    );
+  }
+
+  Widget _buildEpisodeTile(EpisodeItem ep, {VoidCallback? onSelected}) {
+    final playing = ep.episodeId == _currentEpisodeId;
+    final watched = !playing && _userStore.hasWatchedEpisode(widget.vodId, widget.categoryId, ep.episodeId);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () {
+          if (!isDesktopPlatform) HapticFeedback.selectionClick();
+          _loadEpisode(ep.episodeId);
+          onSelected?.call();
+        },
+        child: Stack(
+          children: [
+            Container(
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: playing ? SakuraColors.pinkSoft : SakuraColors.cardBg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: playing
+                      ? SakuraColors.pink
+                      : (watched ? const Color(0x44FF5C8D) : Colors.transparent),
+                ),
+              ),
+              child: Text(
+                ep.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: playing
+                      ? SakuraColors.pink
+                      : (watched ? SakuraColors.textSecondary : SakuraColors.textPrimary),
+                  fontSize: 12,
+                  fontWeight: playing ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
+            ),
+            if (watched)
+              Positioned(
+                top: 4,
+                right: 4,
+                child: Container(
+                  width: 5,
+                  height: 5,
+                  decoration: const BoxDecoration(
+                    color: SakuraColors.pink,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openAllEpisodesSheet(List<PlayLineGroup> lines) {
+    if (lines.isEmpty) return;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: SakuraColors.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (_, setSheetState) {
+            final safeIdx = _selectedLineIdx.clamp(0, lines.length - 1);
+            final eps = _reverseOrder
+                ? lines[safeIdx].episodes.reversed.toList()
+                : lines[safeIdx].episodes;
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.65,
+              minChildSize: 0.42,
+              maxChildSize: 0.88,
+              builder: (_, scrollCtrl) => SafeArea(
+                top: false,
+                child: Column(
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 10, bottom: 6),
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: SakuraColors.divider,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 2, 10, 8),
+                      child: Row(
+                        children: [
+                          Text(
+                            '全部选集 · 共 ${eps.length} 集',
+                            style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: () {
+                              setState(() => _reverseOrder = !_reverseOrder);
+                              setSheetState(() {});
+                            },
+                            icon: const Icon(Icons.swap_vert, size: 16, color: SakuraColors.textSecondary),
+                            label: Text(_reverseOrder ? '倒序' : '正序', style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 12)),
+                          ),
+                          IconButton(
+                            onPressed: () => Navigator.of(sheetCtx).pop(),
+                            icon: const Icon(Icons.close, color: SakuraColors.textSecondary, size: 20),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (lines.length > 1)
+                      SizedBox(
+                        height: 36,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          itemCount: lines.length,
+                          separatorBuilder: (_, __) => const SizedBox(width: 8),
+                          itemBuilder: (_, idx) {
+                            final on = idx == safeIdx;
+                            return GestureDetector(
+                              onTap: () {
+                                setState(() => _selectedLineIdx = idx);
+                                setSheetState(() {});
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: on ? SakuraColors.pinkSoft : SakuraColors.cardBg,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: on ? SakuraColors.pink : Colors.transparent),
+                                ),
+                                child: Text(
+                                  '${lines[idx].lineName} (${lines[idx].episodes.length})',
+                                  style: TextStyle(
+                                    color: on ? SakuraColors.pink : SakuraColors.textSecondary,
+                                    fontSize: 12,
+                                    fontWeight: on ? FontWeight.bold : FontWeight.normal,
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: ListenableBuilder(
+                        listenable: _userStore,
+                        builder: (_, __) => GridView.builder(
+                          controller: scrollCtrl,
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 4,
+                            crossAxisSpacing: 8,
+                            mainAxisSpacing: 8,
+                            childAspectRatio: 2.25,
+                          ),
+                          itemCount: eps.length,
+                          itemBuilder: (_, i) => _buildEpisodeTile(
+                            eps[i],
+                            onSelected: () => Navigator.of(sheetCtx).pop(),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildFollowActionButton() {
+    final follow = _userStore.getFollow(widget.vodId, widget.categoryId);
+    if (follow == null) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: _handleToggleFollow,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+            decoration: BoxDecoration(
+              gradient: SakuraColors.pinkGradient,
+              borderRadius: BorderRadius.circular(18),
+              boxShadow: const [BoxShadow(color: Color(0x44FF5C8D), blurRadius: 8, offset: Offset(0, 3))],
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.add_rounded, color: Colors.white, size: 16),
+                SizedBox(width: 2),
+                Text('追番', style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return PopupMenuButton<String>(
+      tooltip: '管理追番状态',
+      color: SakuraColors.cardBg,
+      onSelected: (val) {
+        if (val == '__remove__') {
+          _handleToggleFollow();
+        } else {
+          _handleSetFollowStatus(FollowStatus.fromName(val));
+        }
+      },
+      itemBuilder: (_) => [
+        for (final st in FollowStatus.values)
+          PopupMenuItem<String>(
+            value: st.name,
+            height: 36,
+            child: Row(
+              children: [
+                Icon(
+                  st == follow.status ? Icons.check_circle : Icons.circle_outlined,
+                  size: 15,
+                  color: st == follow.status ? SakuraColors.pink : SakuraColors.textSecondary,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '标记为「${st.label}」',
+                  style: TextStyle(
+                    color: st == follow.status ? SakuraColors.pink : SakuraColors.textPrimary,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        const PopupMenuDivider(height: 8),
+        const PopupMenuItem<String>(
+          value: '__remove__',
+          height: 34,
+          child: Row(
+            children: [
+              Icon(Icons.heart_broken_outlined, size: 15, color: SakuraColors.textSecondary),
+              SizedBox(width: 8),
+              Text('取消追番', style: TextStyle(color: SakuraColors.textSecondary, fontSize: 12)),
+            ],
+          ),
+        ),
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: SakuraColors.pinkSoft,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: SakuraColors.pink, width: 1),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.check_rounded, color: SakuraColors.pink, size: 15),
+            const SizedBox(width: 3),
+            Text(
+              '已追番 · ${follow.status.label}',
+              style: const TextStyle(color: SakuraColors.pink, fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+            const Icon(Icons.arrow_drop_down, color: SakuraColors.pink, size: 16),
+          ],
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: !_isFullscreen,
+      canPop: !_isFullscreen && !_isTheaterMode && !_isPlayerLocked,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _isFullscreen) {
-          setState(() => _isFullscreen = false);
+        if (!didPop) {
+          if (_isPlayerLocked) {
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                const SnackBar(
+                  content: Text('屏幕已锁定，请先点击左侧锁图标解锁'),
+                  duration: Duration(milliseconds: 1400),
+                ),
+              );
+          } else if (_isFullscreen) {
+            setState(() => _isFullscreen = false);
+          } else if (_isTheaterMode) {
+            setState(() => _isTheaterMode = false);
+          }
         }
       },
       child: Scaffold(
         backgroundColor: SakuraColors.bg,
         body: LayoutBuilder(
           builder: (_, box) {
-            if (_isFullscreen) {
+            if (_isFullscreen || _isTheaterMode) {
               return SizedBox.expand(child: _buildPlayerWidget());
             }
             // Windows 桌面端 / 平板横屏：左右分栏（左宽幅播放器 + 右 360px 详情选集栏）

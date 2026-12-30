@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-import 'package:window_manager/window_manager.dart';
 import '../models/models.dart';
 import '../services/anime4k_shaders.dart';
+import '../services/desktop_window_bridge.dart';
+import '../services/mobile_device_bridge.dart';
+import 'player_shortcut_controller.dart';
 import 'sakura_widgets.dart';
 
 enum _PanelMode { none, episodes, speed, sources, enhance }
@@ -61,10 +63,11 @@ String _formatDur(Duration d) {
   return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
 }
 
-/// 手绘 B 站风格纤细小圆点进度条（带缓冲条 & 拖动放大）
+/// 手绘 B 站 / YouTube 风格纤细进度条（带缓冲条、悬停变粗与悬停时间预览气泡）
 class BiliSeekBar extends StatefulWidget {
   final double progress;
   final double buffered;
+  final Duration duration;
   final bool isScrubbing;
   final ValueChanged<double> onScrubUpdate;
   final VoidCallback onScrubEnd;
@@ -73,6 +76,7 @@ class BiliSeekBar extends StatefulWidget {
     super.key,
     required this.progress,
     required this.buffered,
+    required this.duration,
     required this.isScrubbing,
     required this.onScrubUpdate,
     required this.onScrubEnd,
@@ -84,6 +88,7 @@ class BiliSeekBar extends StatefulWidget {
 
 class _BiliSeekBarState extends State<BiliSeekBar> {
   double _width = 1.0;
+  double? _hoverFrac;
 
   void _emit(double dx) {
     widget.onScrubUpdate((dx / _width).clamp(0.0, 1.0));
@@ -94,8 +99,24 @@ class _BiliSeekBarState extends State<BiliSeekBar> {
     return LayoutBuilder(
       builder: (_, box) {
         _width = box.maxWidth <= 0 ? 1.0 : box.maxWidth;
+        final hoverFrac = isDesktopPlatform ? _hoverFrac : null;
+        final showTooltip = hoverFrac != null && !widget.isScrubbing && widget.duration.inMilliseconds > 0;
+        final hoverDur = showTooltip
+            ? Duration(milliseconds: (hoverFrac * widget.duration.inMilliseconds).round())
+            : Duration.zero;
+        final bubbleLeft = showTooltip ? (hoverFrac * _width - 26).clamp(0.0, (_width - 52).clamp(0.0, _width)) : 0.0;
+
         return MouseRegion(
           cursor: SystemMouseCursors.click,
+          onHover: (e) {
+            final next = (e.localPosition.dx / _width).clamp(0.0, 1.0);
+            if (_hoverFrac == null || (next - _hoverFrac!).abs() > 0.004) {
+              setState(() => _hoverFrac = next);
+            }
+          },
+          onExit: (_) {
+            if (_hoverFrac != null) setState(() => _hoverFrac = null);
+          },
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTapDown: (d) {
@@ -107,14 +128,47 @@ class _BiliSeekBarState extends State<BiliSeekBar> {
             onHorizontalDragEnd: (_) => widget.onScrubEnd(),
             onHorizontalDragCancel: widget.onScrubEnd,
             child: SizedBox(
-              height: 24,
+              height: isDesktopPlatform ? 26 : 34,
               width: double.infinity,
-              child: CustomPaint(
-                painter: _SeekBarPainter(
-                  progress: widget.progress.clamp(0.0, 1.0),
-                  buffered: widget.buffered.clamp(0.0, 1.0),
-                  isScrubbing: widget.isScrubbing,
-                ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                alignment: Alignment.center,
+                children: [
+                  Positioned.fill(
+                    child: CustomPaint(
+                      painter: _SeekBarPainter(
+                        progress: widget.progress.clamp(0.0, 1.0),
+                        buffered: widget.buffered.clamp(0.0, 1.0),
+                        hoverFrac: hoverFrac,
+                        isScrubbing: widget.isScrubbing,
+                      ),
+                    ),
+                  ),
+                  if (showTooltip)
+                    Positioned(
+                      left: bubbleLeft,
+                      top: -26,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xE6111420),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(color: const Color(0x33FFFFFF), width: 0.7),
+                          ),
+                          child: Text(
+                            _formatDur(hoverDur),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -127,19 +181,22 @@ class _BiliSeekBarState extends State<BiliSeekBar> {
 class _SeekBarPainter extends CustomPainter {
   final double progress;
   final double buffered;
+  final double? hoverFrac;
   final bool isScrubbing;
 
   const _SeekBarPainter({
     required this.progress,
     required this.buffered,
+    required this.hoverFrac,
     required this.isScrubbing,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final trackH = isScrubbing ? 4.0 : 3.0;
+    final isHovering = hoverFrac != null;
+    final trackH = isScrubbing ? 4.8 : (isHovering ? 4.2 : 3.0);
     final cy = size.height / 2.0;
-    final radius = isScrubbing ? 7.5 : 5.5;
+    final radius = isScrubbing ? 7.5 : (isHovering ? 6.5 : 5.0);
     final usable = (size.width - radius * 2).clamp(1.0, double.infinity);
     final sx = radius;
     final rRectRadius = Radius.circular(trackH / 2);
@@ -154,6 +211,16 @@ class _SeekBarPainter extends CustomPainter {
         Paint()..color = const Color(0x88FFFFFF),
       );
     }
+    if (hoverFrac != null && !isScrubbing) {
+      final hx = sx + usable * hoverFrac!;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(sx, cy - trackH / 2, (hx - sx).clamp(0.0, usable), trackH),
+          rRectRadius,
+        ),
+        Paint()..color = const Color(0x38FFFFFF),
+      );
+    }
     final activeW = usable * progress;
     if (activeW > 0) {
       canvas.drawRRect(
@@ -162,8 +229,8 @@ class _SeekBarPainter extends CustomPainter {
       );
     }
     final cx = sx + activeW;
-    if (isScrubbing) {
-      canvas.drawCircle(Offset(cx, cy), radius + 4, Paint()..color = const Color(0x55FF5C8D));
+    if (isScrubbing || isHovering) {
+      canvas.drawCircle(Offset(cx, cy), radius + 4, Paint()..color = const Color(0x4DFF5C8D));
     }
     canvas.drawCircle(Offset(cx, cy), radius, Paint()..color = Colors.white);
     canvas.drawCircle(Offset(cx, cy), radius - 1.8, Paint()..color = SakuraColors.pink);
@@ -171,7 +238,10 @@ class _SeekBarPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SeekBarPainter old) =>
-      old.progress != progress || old.buffered != buffered || old.isScrubbing != isScrubbing;
+      old.progress != progress ||
+      old.buffered != buffered ||
+      old.hoverFrac != hoverFrac ||
+      old.isScrubbing != isScrubbing;
 }
 
 /// 跨三端（Android / iOS / Windows）高性能 B 站风格 media_kit (libmpv) 播放器：
@@ -188,6 +258,7 @@ class BiliMediaKitPlayer extends StatefulWidget {
   final String statusText;
   final bool isLoading;
   final bool isFullscreen;
+  final bool isTheaterMode;
   final List<EpisodeItem> episodes;
   final int currentEpisodeId;
   final List<PlayStreamSource> sources;
@@ -197,14 +268,25 @@ class BiliMediaKitPlayer extends StatefulWidget {
   final InterpolationMode interpolationMode;
   final Anime4kMode anime4kMode;
   final double sourceFps;
+  final bool isFollowed;
+  final String? resumeBannerText;
+  final int doubleTapStepSec;
+  final bool allowBackgroundAudio;
   final VoidCallback onToggleFullscreen;
+  final VoidCallback? onToggleTheaterMode;
   final VoidCallback onBack;
   final ValueChanged<int> onSelectEpisode;
   final VoidCallback onNextEpisode;
   final ValueChanged<int> onSelectSource;
   final VoidCallback onReload;
+  final VoidCallback? onToggleFollow;
+  final VoidCallback? onRestartFromBeginning;
+  final VoidCallback? onDismissResumeBanner;
   final void Function(bool enabled, InterpolationMode mode) onChangeInterpolation;
   final ValueChanged<Anime4kMode> onChangeAnime4k;
+  final ValueChanged<int>? onChangeDoubleTapStep;
+  final ValueChanged<bool>? onChangeAllowBackgroundAudio;
+  final ValueChanged<bool>? onLockChanged;
 
   const BiliMediaKitPlayer({
     super.key,
@@ -215,6 +297,7 @@ class BiliMediaKitPlayer extends StatefulWidget {
     required this.statusText,
     required this.isLoading,
     required this.isFullscreen,
+    this.isTheaterMode = false,
     required this.episodes,
     required this.currentEpisodeId,
     required this.sources,
@@ -224,14 +307,25 @@ class BiliMediaKitPlayer extends StatefulWidget {
     required this.interpolationMode,
     required this.anime4kMode,
     required this.sourceFps,
+    this.isFollowed = false,
+    this.resumeBannerText,
+    this.doubleTapStepSec = 5,
+    this.allowBackgroundAudio = false,
     required this.onToggleFullscreen,
+    this.onToggleTheaterMode,
     required this.onBack,
     required this.onSelectEpisode,
     required this.onNextEpisode,
     required this.onSelectSource,
     required this.onReload,
+    this.onToggleFollow,
+    this.onRestartFromBeginning,
+    this.onDismissResumeBanner,
     required this.onChangeInterpolation,
     required this.onChangeAnime4k,
+    this.onChangeDoubleTapStep,
+    this.onChangeAllowBackgroundAudio,
+    this.onLockChanged,
   });
 
   @override
@@ -245,6 +339,8 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   late final ValueNotifier<_ProgressSnapshot> _progressNotifier;
   int _lastPositionEmitMs = 0;
   int _lastBufferEmitMs = 0;
+  int _lastHoverShowMs = 0;
+  Offset _lastHoverPos = Offset.zero;
 
   bool _controlsVisible = true;
   bool _isLocked = false;
@@ -253,12 +349,18 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
 
   bool _isPlaying = false;
   bool _isBuffering = true;
+  bool _appliedSystemFullscreen = false;
   double _speed = 1.0;
-  double _volume = 100.0;
+  late final VolumeMemoryState _volState;
   int _resizeIdx = 0; // 0: 适应 1: 铺满 2: 拉伸
+  bool _volumePopoverOpen = false;
+  Timer? _volumeHudTimer;
+  String? _toastText;
+  Timer? _toastTimer;
+  late final HoldForward2xController _hold2xController;
 
-  // 双击左右快进/快退与连击累加状态
-  int _doubleTapStepSec = 10;
+  // 双击左右 / A·D·方向键快进快退与连击累加状态（默认 5 秒，对标 B 站 / YouTube，可持久化）
+  late int _doubleTapStepSec;
   double _lastDoubleTapDx = 0;
   _DoubleTapZone _doubleTapZone = _DoubleTapZone.none;
   int _doubleTapAccumSec = 0;
@@ -271,6 +373,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
 
   bool _isLongPress2x = false;
   _DragMode _dragMode = _DragMode.none;
+  bool _panIgnoredEdge = false;
   double _dragStartX = 0;
   double _dragDx = 0;
   double _dragDy = 0;
@@ -278,18 +381,42 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   Duration _dragSeekTarget = Duration.zero;
   Duration _dragSeekDelta = Duration.zero;
   double _dragStartVol = 100.0;
+  double _dragStartBrightness = 0.5;
   double _hudPercent = 0.5;
-  double _virtualBrightness = 1.0;
+  double _hardwareBrightness = 0.5;
+  bool _brightnessModified = false;
+  double? _androidSystemVol;
+  String _clockText = '';
+  Timer? _clockTimer;
 
   final List<StreamSubscription<dynamic>> _subs = [];
 
   @override
   void initState() {
     super.initState();
+    _doubleTapStepSec = widget.doubleTapStepSec;
     final st = widget.player.state;
     _isPlaying = st.playing;
     _isBuffering = st.buffering;
-    _volume = st.volume;
+    _volState = VolumeMemoryState(initialVolume: st.volume);
+    if (!isDesktopPlatform) {
+      _syncMobileHardwareMetrics();
+    }
+    _syncClockTimer();
+    _hold2xController = HoldForward2xController(
+      holdThreshold: const Duration(milliseconds: 260),
+      onShortForward: () => _triggerRelativeSeek(_doubleTapStepSec),
+      onEnterHold2x: () {
+        if (!mounted) return;
+        setState(() => _isLongPress2x = true);
+        widget.player.setRate(2.0);
+      },
+      onExitHold2x: () {
+        if (!mounted) return;
+        setState(() => _isLongPress2x = false);
+        widget.player.setRate(_speed);
+      },
+    );
     _progressNotifier = ValueNotifier(
       _ProgressSnapshot(
         position: st.position,
@@ -297,6 +424,13 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
         buffered: st.buffer,
       ),
     );
+
+    if (isDesktopPlatform) {
+      HardwareKeyboard.instance.addHandler(_onHardwareKey);
+    }
+    if (widget.isFullscreen) {
+      _applySystemFullscreen(true);
+    }
 
     final s = widget.player.stream;
     _subs.addAll([
@@ -339,7 +473,11 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
           _progressNotifier.value = cur.copyWith(buffered: v);
         }
       }),
-      s.volume.listen((v) => _volume = v),
+      s.volume.listen((v) {
+        if (mounted && (_volState.volume - v).abs() > 0.5) {
+          setState(() => _volState.setVolume(v));
+        }
+      }),
       s.rate.listen((r) {
         if (mounted && !_isLongPress2x && (r - _speed).abs() > 0.01) {
           setState(() => _speed = r);
@@ -352,46 +490,103 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   @override
   void didUpdateWidget(covariant BiliMediaKitPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.doubleTapStepSec != widget.doubleTapStepSec) {
+      _doubleTapStepSec = widget.doubleTapStepSec;
+    }
     if (oldWidget.isFullscreen != widget.isFullscreen) {
       _panel = _PanelMode.none;
+      if (!widget.isFullscreen && _isLocked) {
+        _isLocked = false;
+        widget.onLockChanged?.call(false);
+      }
       _applySystemFullscreen(widget.isFullscreen);
+      _syncClockTimer();
+    }
+  }
+
+  Future<void> _syncMobileHardwareMetrics() async {
+    final b = await MobileDeviceBridge.instance.getBrightness();
+    final sv = await MobileDeviceBridge.instance.getSystemVolume();
+    if (!mounted) return;
+    _hardwareBrightness = b;
+    if (sv != null) {
+      _androidSystemVol = sv;
+    }
+  }
+
+  String _formatNowClock() {
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  void _syncClockTimer() {
+    _clockTimer?.cancel();
+    if (!isDesktopPlatform && widget.isFullscreen) {
+      _clockText = _formatNowClock();
+      _clockTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (!mounted) return;
+        final next = _formatNowClock();
+        if (next != _clockText) {
+          setState(() => _clockText = next);
+        }
+      });
+    } else {
+      _clockText = '';
     }
   }
 
   @override
   void dispose() {
+    if (isDesktopPlatform) {
+      HardwareKeyboard.instance.removeHandler(_onHardwareKey);
+    }
+    _hold2xController.dispose();
     _hideTimer?.cancel();
     _doubleTapFeedbackTimer?.cancel();
     _centerIconTimer?.cancel();
+    _volumeHudTimer?.cancel();
+    _toastTimer?.cancel();
+    _clockTimer?.cancel();
     for (final sub in _subs) {
       sub.cancel();
     }
     _progressNotifier.dispose();
     _focusNode.dispose();
-    _applySystemFullscreen(false);
+    if (_brightnessModified) {
+      MobileDeviceBridge.instance.resetBrightness();
+    }
+    if (_appliedSystemFullscreen) {
+      _applySystemFullscreen(false);
+    }
     super.dispose();
   }
 
   Future<void> _applySystemFullscreen(bool full) async {
+    if (!full && !_appliedSystemFullscreen) return;
+    _appliedSystemFullscreen = full;
     if (Platform.isWindows) {
-      try {
-        await windowManager.setFullScreen(full);
-      } catch (_) {}
+      await DesktopWindowBridge.instance.setNativeFullscreen(full);
     } else if (Platform.isAndroid || Platform.isIOS) {
       if (full) {
         await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-        await SystemChrome.setPreferredOrientations([
-          DeviceOrientation.landscapeLeft,
-          DeviceOrientation.landscapeRight,
-        ]);
+        await MobileDeviceBridge.instance.setOrientation(MobileOrientationMode.landscape);
       } else {
         await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-        await SystemChrome.setPreferredOrientations([
-          DeviceOrientation.portraitUp,
-          DeviceOrientation.portraitDown,
-          DeviceOrientation.landscapeLeft,
-          DeviceOrientation.landscapeRight,
-        ]);
+        SystemChrome.setSystemUIOverlayStyle(
+          const SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: Brightness.light,
+            statusBarBrightness: Brightness.dark,
+            systemNavigationBarColor: Colors.transparent,
+            systemNavigationBarIconBrightness: Brightness.light,
+          ),
+        );
+        final isTablet = mounted && MediaQuery.sizeOf(context).shortestSide >= 600;
+        await MobileDeviceBridge.instance.setOrientation(
+          isTablet ? MobileOrientationMode.auto : MobileOrientationMode.portrait,
+        );
       }
     }
   }
@@ -400,7 +595,11 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     _hideTimer?.cancel();
     if (!_controlsVisible) return;
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _isPlaying && _panel == _PanelMode.none && !_progressNotifier.value.isScrubbing) {
+      if (mounted &&
+          _isPlaying &&
+          _panel == _PanelMode.none &&
+          !_volumePopoverOpen &&
+          !_progressNotifier.value.isScrubbing) {
         setState(() => _controlsVisible = false);
       }
     });
@@ -478,33 +677,165 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
         _ => '适应',
       };
 
-  void _handleKeyEvent(KeyEvent event) {
-    if (event is! KeyDownEvent) return;
+  void _showToast(String msg) {
+    if (!mounted) return;
+    setState(() => _toastText = msg);
+    _toastTimer?.cancel();
+    _toastTimer = Timer(const Duration(milliseconds: 1100), () {
+      if (mounted) setState(() => _toastText = null);
+    });
+  }
+
+  void _applyVolume(double v, {bool showHud = true}) {
+    final next = _volState.setVolume(v);
+    widget.player.setVolume(next);
+    if (mounted) setState(() {});
+    if (showHud) _showVolumeHud(next);
+  }
+
+  void _toggleMute({bool showHud = true}) {
+    final next = _volState.toggleMute();
+    widget.player.setVolume(next);
+    if (mounted) setState(() {});
+    if (showHud) _showVolumeHud(next);
+  }
+
+  void _stepSpeed(int direction) {
+    var idx = _speedOptions.indexWhere((s) => (s - _speed).abs() < 0.02);
+    if (idx < 0) idx = 2; // 1.0x
+    final nextIdx = (idx + direction).clamp(0, _speedOptions.length - 1);
+    final nextSpeed = _speedOptions[nextIdx];
+    setState(() => _speed = nextSpeed);
+    widget.player.setRate(nextSpeed);
+    _showToast('播放倍速 ${nextSpeed}x');
+  }
+
+  /// 全局硬件键盘监听：即使刚点击过选集/追番等右侧控件，快捷键依旧 100% 灵敏生效
+  bool _onHardwareKey(KeyEvent event) {
+    if (!mounted) return false;
+    // 若当前路由不在栈顶或焦点正位于文本输入框，交由系统处理
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return false;
+    final focusedWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    if (focusedWidget is EditableText) return false;
+    // 组合修饰键（Ctrl/Alt/Meta）不拦截
+    final hw = HardwareKeyboard.instance;
+    if (hw.isControlPressed || hw.isAltPressed || hw.isMetaPressed) return false;
+
     final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.space) {
+    final phys = event.physicalKey;
+
+    bool isKey(LogicalKeyboardKey l, PhysicalKeyboardKey p) => key == l || phys == p;
+
+    // D 键 / 右方向键 →：短按快进，长按 (>=260ms) 2.0x 倍速播放，松开即恢复原速
+    final isD = isKey(LogicalKeyboardKey.keyD, PhysicalKeyboardKey.keyD);
+    final isRight = isKey(LogicalKeyboardKey.arrowRight, PhysicalKeyboardKey.arrowRight);
+    if (isD || isRight) {
+      final token = isD ? PhysicalKeyboardKey.keyD : PhysicalKeyboardKey.arrowRight;
+      if (event is KeyDownEvent) {
+        _hold2xController.onKeyDown(token);
+        return true;
+      }
+      if (event is KeyRepeatEvent) {
+        return true;
+      }
+      if (event is KeyUpEvent) {
+        _hold2xController.onKeyUp(token);
+        return true;
+      }
+      return false;
+    }
+
+    if (event is! KeyDownEvent) return false;
+
+    if (isKey(LogicalKeyboardKey.space, PhysicalKeyboardKey.space) ||
+        isKey(LogicalKeyboardKey.keyK, PhysicalKeyboardKey.keyK)) {
       final willPlay = !_isPlaying;
       widget.player.playOrPause();
       _showCenterIconFeedback(willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded);
       _showControls();
-    } else if (key == LogicalKeyboardKey.arrowRight) {
-      _triggerRelativeSeek(_doubleTapStepSec);
-    } else if (key == LogicalKeyboardKey.arrowLeft) {
-      _triggerRelativeSeek(-_doubleTapStepSec);
-    } else if (key == LogicalKeyboardKey.arrowUp) {
-      final v = (_volume + 10).clamp(0.0, 100.0);
-      widget.player.setVolume(v);
-      _showVolumeHud(v);
-    } else if (key == LogicalKeyboardKey.arrowDown) {
-      final v = (_volume - 10).clamp(0.0, 100.0);
-      widget.player.setVolume(v);
-      _showVolumeHud(v);
-    } else if (key == LogicalKeyboardKey.keyF) {
-      widget.onToggleFullscreen();
-    } else if (key == LogicalKeyboardKey.escape && widget.isFullscreen) {
-      widget.onToggleFullscreen();
-    } else if (key == LogicalKeyboardKey.keyN && widget.hasNextEpisode) {
-      widget.onNextEpisode();
+      return true;
     }
+    if (isKey(LogicalKeyboardKey.keyA, PhysicalKeyboardKey.keyA) ||
+        isKey(LogicalKeyboardKey.arrowLeft, PhysicalKeyboardKey.arrowLeft)) {
+      _triggerRelativeSeek(-_doubleTapStepSec);
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.arrowUp, PhysicalKeyboardKey.arrowUp)) {
+      _applyVolume(_volState.volume + 5.0);
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.arrowDown, PhysicalKeyboardKey.arrowDown)) {
+      _applyVolume(_volState.volume - 5.0);
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.keyM, PhysicalKeyboardKey.keyM)) {
+      _toggleMute();
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.keyF, PhysicalKeyboardKey.keyF)) {
+      widget.onToggleFullscreen();
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.keyT, PhysicalKeyboardKey.keyT) && widget.onToggleTheaterMode != null) {
+      widget.onToggleTheaterMode!.call();
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.escape, PhysicalKeyboardKey.escape)) {
+      if (_panel != _PanelMode.none) {
+        setState(() => _panel = _PanelMode.none);
+        return true;
+      }
+      if (widget.isFullscreen) {
+        widget.onToggleFullscreen();
+        return true;
+      }
+      if (widget.isTheaterMode && widget.onToggleTheaterMode != null) {
+        widget.onToggleTheaterMode!.call();
+        return true;
+      }
+      return false;
+    }
+    if (isKey(LogicalKeyboardKey.keyN, PhysicalKeyboardKey.keyN) && widget.hasNextEpisode) {
+      widget.onNextEpisode();
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.bracketLeft, PhysicalKeyboardKey.bracketLeft)) {
+      _stepSpeed(-1);
+      return true;
+    }
+    if (isKey(LogicalKeyboardKey.bracketRight, PhysicalKeyboardKey.bracketRight)) {
+      _stepSpeed(1);
+      return true;
+    }
+
+    // YouTube 同款数字键 0~9 快速按百分比定位（0% ~ 90%）
+    final digitIndex = _digitKeyToPercent(key, phys);
+    if (digitIndex != null) {
+      final dur = _progressNotifier.value.duration;
+      if (dur.inMilliseconds > 0) {
+        final target = Duration(milliseconds: (dur.inMilliseconds * (digitIndex / 10.0)).round());
+        widget.player.seek(target);
+        _progressNotifier.value = _progressNotifier.value.copyWith(position: target);
+        _showToast('跳转至 ${digitIndex * 10}% (${_formatDur(target)})');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int? _digitKeyToPercent(LogicalKeyboardKey key, PhysicalKeyboardKey phys) {
+    if (key == LogicalKeyboardKey.digit0 || key == LogicalKeyboardKey.numpad0 || phys == PhysicalKeyboardKey.digit0) return 0;
+    if (key == LogicalKeyboardKey.digit1 || key == LogicalKeyboardKey.numpad1 || phys == PhysicalKeyboardKey.digit1) return 1;
+    if (key == LogicalKeyboardKey.digit2 || key == LogicalKeyboardKey.numpad2 || phys == PhysicalKeyboardKey.digit2) return 2;
+    if (key == LogicalKeyboardKey.digit3 || key == LogicalKeyboardKey.numpad3 || phys == PhysicalKeyboardKey.digit3) return 3;
+    if (key == LogicalKeyboardKey.digit4 || key == LogicalKeyboardKey.numpad4 || phys == PhysicalKeyboardKey.digit4) return 4;
+    if (key == LogicalKeyboardKey.digit5 || key == LogicalKeyboardKey.numpad5 || phys == PhysicalKeyboardKey.digit5) return 5;
+    if (key == LogicalKeyboardKey.digit6 || key == LogicalKeyboardKey.numpad6 || phys == PhysicalKeyboardKey.digit6) return 6;
+    if (key == LogicalKeyboardKey.digit7 || key == LogicalKeyboardKey.numpad7 || phys == PhysicalKeyboardKey.digit7) return 7;
+    if (key == LogicalKeyboardKey.digit8 || key == LogicalKeyboardKey.numpad8 || phys == PhysicalKeyboardKey.digit8) return 8;
+    if (key == LogicalKeyboardKey.digit9 || key == LogicalKeyboardKey.numpad9 || phys == PhysicalKeyboardKey.digit9) return 9;
+    return null;
   }
 
   void _showVolumeHud(double vol) {
@@ -512,7 +843,8 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       _dragMode = _DragMode.volume;
       _hudPercent = vol / 100.0;
     });
-    Future.delayed(const Duration(milliseconds: 900), () {
+    _volumeHudTimer?.cancel();
+    _volumeHudTimer = Timer(const Duration(milliseconds: 950), () {
       if (mounted && _dragMode == _DragMode.volume) {
         setState(() => _dragMode = _DragMode.none);
       }
@@ -552,32 +884,33 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   @override
   Widget build(BuildContext context) {
     final enhanceActive = widget.interpolationEnabled || widget.anime4kMode != Anime4kMode.off;
+    final safePad = (!isDesktopPlatform && widget.isFullscreen)
+        ? MediaQuery.paddingOf(context)
+        : EdgeInsets.zero;
 
-    return KeyboardListener(
+    return Focus(
       focusNode: _focusNode,
       autofocus: isDesktopPlatform,
-      onKeyEvent: _handleKeyEvent,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final w = constraints.maxWidth <= 0 ? 1.0 : constraints.maxWidth;
           final h = constraints.maxHeight <= 0 ? 1.0 : constraints.maxHeight;
+          final isCompactMobile = !isDesktopPlatform && !widget.isFullscreen && w < 440;
 
-          return Listener(
-            onPointerSignal: (signal) {
-              if (signal is PointerScrollEvent && isDesktopPlatform) {
-                final delta = signal.scrollDelta.dy < 0 ? 6.0 : -6.0;
-                final nextVol = (_volume + delta).clamp(0.0, 100.0);
-                widget.player.setVolume(nextVol);
-                _showVolumeHud(nextVol);
-              }
+          return MouseRegion(
+            onHover: (event) {
+              if (!isDesktopPlatform) return;
+              // 高回报率鼠标节流防抖：移动 >= 4px 且距上次触发 >= 280ms 才刷新显控，避免每秒数百次重建 Timer
+              if ((event.localPosition - _lastHoverPos).distanceSquared < 16) return;
+              _lastHoverPos = event.localPosition;
+              final now = DateTime.now().millisecondsSinceEpoch;
+              if (_controlsVisible && now - _lastHoverShowMs < 280) return;
+              _lastHoverShowMs = now;
+              _showControls();
             },
-            child: MouseRegion(
-              onHover: (_) {
-                if (isDesktopPlatform) _showControls();
-              },
-              child: Container(
-                color: Colors.black,
-                child: Stack(
+            child: Container(
+              color: Colors.black,
+              child: Stack(
                   fit: StackFit.expand,
                   children: [
                     // 1. media_kit libmpv 视频渲染层（RepaintBoundary 隔绝上层控制栏重绘）
@@ -589,14 +922,6 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         fill: Colors.black,
                       ),
                     ),
-
-                    // 1.5 跨端屏幕亮度调节遮罩
-                    if (_virtualBrightness < 0.99)
-                      IgnorePointer(
-                        child: Container(
-                          color: Colors.black.withValues(alpha: (1.0 - _virtualBrightness).clamp(0.0, 0.72)),
-                        ),
-                      ),
 
                     // 2. 全套三区双击 + B 站手势层
                     GestureDetector(
@@ -620,15 +945,18 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         final rightBound = w * 0.65;
                         if (_lastDoubleTapDx < leftBound) {
                           // 双击左侧 1/3：快退（支持连击累加）
+                          if (!isDesktopPlatform) HapticFeedback.selectionClick();
                           _triggerRelativeSeek(-_doubleTapStepSec);
                         } else if (_lastDoubleTapDx > rightBound) {
                           // 双击右侧 1/3：快进（支持连击累加）
+                          if (!isDesktopPlatform) HapticFeedback.selectionClick();
                           _triggerRelativeSeek(_doubleTapStepSec);
                         } else {
                           // 双击中间 1/3：桌面切换全屏，移动端播放/暂停
                           if (isDesktopPlatform) {
                             widget.onToggleFullscreen();
                           } else {
+                            HapticFeedback.lightImpact();
                             final willPlay = !_isPlaying;
                             widget.player.playOrPause();
                             _showCenterIconFeedback(
@@ -640,6 +968,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       onLongPressStart: (_) {
                         // 桌面端鼠标长按不触发 2.0x，避免拖动/选中误触导致倍速锁死
                         if (isDesktopPlatform || _isLocked || !_isPlaying) return;
+                        HapticFeedback.lightImpact();
                         setState(() => _isLongPress2x = true);
                         widget.player.setRate(2.0);
                       },
@@ -655,15 +984,26 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       },
                       onPanStart: (d) {
                         if (_isLocked || _panel != _PanelMode.none || isDesktopPlatform) return;
-                        _dragStartX = d.localPosition.dx;
+                        // 全面屏左右 20dp 边缘保留给系统侧滑返回手势，避免手势冲突
+                        final dx = d.localPosition.dx;
+                        if (dx < 20.0 || dx > w - 20.0) {
+                          _panIgnoredEdge = true;
+                          return;
+                        }
+                        _panIgnoredEdge = false;
+                        _dragStartX = dx;
                         _dragDx = 0;
                         _dragDy = 0;
                         _dragMode = _DragMode.none;
                         _dragStartPos = _progressNotifier.value.position;
-                        _dragStartVol = _volume;
+                        _dragStartBrightness = _hardwareBrightness;
+                        _dragStartVol = Platform.isAndroid && _androidSystemVol != null
+                            ? (_androidSystemVol! * 100.0)
+                            : _volState.volume;
+                        _syncMobileHardwareMetrics();
                       },
                       onPanUpdate: (d) {
-                        if (_isLocked || _panel != _PanelMode.none || isDesktopPlatform) return;
+                        if (_panIgnoredEdge || _isLocked || _panel != _PanelMode.none || isDesktopPlatform) return;
                         _dragDx += d.delta.dx;
                         _dragDy += d.delta.dy;
                         if (_dragMode == _DragMode.none) {
@@ -686,22 +1026,39 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                             _dragSeekDelta = _dragSeekTarget - _dragStartPos;
                           });
                         } else if (_dragMode == _DragMode.brightness) {
-                          final next = (_virtualBrightness - d.delta.dy / (h * 0.7)).clamp(0.25, 1.0);
-                          setState(() {
-                            _virtualBrightness = next;
-                            _hudPercent = ((next - 0.25) / 0.75).clamp(0.0, 1.0);
-                          });
+                          final next = (_dragStartBrightness - _dragDy / (h * 0.72)).clamp(0.01, 1.0);
+                          _hardwareBrightness = next;
+                          _brightnessModified = true;
+                          MobileDeviceBridge.instance.setBrightness(next);
+                          setState(() => _hudPercent = next);
                         } else if (_dragMode == _DragMode.volume) {
-                          final next = (_dragStartVol - (_dragDy / (h * 0.7)) * 100.0).clamp(0.0, 100.0);
-                          widget.player.setVolume(next);
+                          final next = (_dragStartVol - (_dragDy / (h * 0.72)) * 100.0).clamp(0.0, 100.0);
+                          if (Platform.isAndroid) {
+                            _androidSystemVol = next / 100.0;
+                            MobileDeviceBridge.instance.setSystemVolume(_androidSystemVol!);
+                            if (_volState.volume < 99.0) {
+                              _volState.setVolume(100.0);
+                              widget.player.setVolume(100.0);
+                            }
+                          } else {
+                            _volState.setVolume(next);
+                            widget.player.setVolume(next);
+                          }
                           setState(() => _hudPercent = next / 100.0);
                         }
                       },
                       onPanEnd: (_) {
+                        _panIgnoredEdge = false;
                         if (_dragMode == _DragMode.seek) {
                           widget.player.seek(_dragSeekTarget);
                           _progressNotifier.value = _progressNotifier.value.copyWith(position: _dragSeekTarget);
                         }
+                        if (_dragMode != _DragMode.none) {
+                          setState(() => _dragMode = _DragMode.none);
+                        }
+                      },
+                      onPanCancel: () {
+                        _panIgnoredEdge = false;
                         if (_dragMode != _DragMode.none) {
                           setState(() => _dragMode = _DragMode.none);
                         }
@@ -728,26 +1085,53 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         ),
                       ),
 
-                    // 3. 长按 2.0x 倍速胶囊
+                    // 3. 长按 D / → / 移动端长按 2.0x 倍速胶囊
                     if (_isLongPress2x)
                       Positioned(
-                        top: 16,
+                        top: 20,
                         left: 0,
                         right: 0,
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: const Color(0xB8000000),
-                              borderRadius: BorderRadius.circular(16),
+                        child: IgnorePointer(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: const Color(0xCC111420),
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(color: const Color(0x88FF5C8D), width: 1),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.fast_forward_rounded, color: SakuraColors.pink, size: 17),
+                                  SizedBox(width: 5),
+                                  Text('2.0x 倍速播放中', style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                                ],
+                              ),
                             ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.fast_forward, color: SakuraColors.pink, size: 16),
-                                SizedBox(width: 4),
-                                Text('2.0x 倍速播放中', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
-                              ],
+                          ),
+                        ),
+                      ),
+
+                    // 3.5 快捷键轻提示（倍速档位 / 百分比跳转等）
+                    if (_toastText != null && !_isLongPress2x)
+                      Positioned(
+                        top: 20,
+                        left: 0,
+                        right: 0,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: const Color(0xCC111420),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: const Color(0x33FFFFFF), width: 0.8),
+                              ),
+                              child: Text(
+                                _toastText!,
+                                style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
                             ),
                           ),
                         ),
@@ -805,19 +1189,26 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       ),
                     ],
 
-                    // 6. 移动端全屏防误触锁屏按钮
+                    // 6. 移动端全屏防误触锁屏按钮（避让刘海/灵动岛安全区）
                     if (!isDesktopPlatform && widget.isFullscreen && _controlsVisible && _panel == _PanelMode.none)
                       Positioned(
-                        left: 18,
+                        left: 16 + safePad.left,
                         top: 0,
                         bottom: 0,
                         child: Center(
                           child: IconButton(
                             onPressed: () {
-                              setState(() => _isLocked = !_isLocked);
+                              HapticFeedback.lightImpact();
+                              final nextLock = !_isLocked;
+                              setState(() => _isLocked = nextLock);
+                              widget.onLockChanged?.call(nextLock);
+                              _showToast(nextLock ? '屏幕已锁定' : '已解除锁屏');
                               _resetAutoHide();
                             },
-                            style: IconButton.styleFrom(backgroundColor: const Color(0x88000000)),
+                            style: IconButton.styleFrom(
+                              backgroundColor: const Color(0x99000000),
+                              minimumSize: const Size(42, 42),
+                            ),
                             icon: Icon(
                               _isLocked ? Icons.lock : Icons.lock_open,
                               color: _isLocked ? SakuraColors.pink : Colors.white,
@@ -827,21 +1218,22 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         ),
                       ),
 
-                    // 7. 顶底渐变控制栏
-                    AnimatedOpacity(
-                      opacity: (_controlsVisible && !_isLocked && _panel == _PanelMode.none) ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 180),
-                      child: IgnorePointer(
-                        ignoring: !(_controlsVisible && !_isLocked && _panel == _PanelMode.none),
-                        child: Column(
+                    // 7. 顶底渐变控制栏（RepaintBoundary 隔绝与视频纹理合成层）
+                    RepaintBoundary(
+                      child: AnimatedOpacity(
+                        opacity: (_controlsVisible && !_isLocked && _panel == _PanelMode.none) ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 180),
+                        child: IgnorePointer(
+                          ignoring: !(_controlsVisible && !_isLocked && _panel == _PanelMode.none),
+                          child: Column(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            // 顶栏
+                            // 顶栏（自动避让横屏刘海/灵动岛安全区）
                             Container(
                               padding: EdgeInsets.fromLTRB(
-                                widget.isFullscreen ? 14 : 4,
-                                widget.isFullscreen ? 10 : 4,
-                                widget.isFullscreen ? 14 : 6,
+                                (widget.isFullscreen ? 14 : 4) + safePad.left,
+                                (widget.isFullscreen ? 10 : 4) + safePad.top,
+                                (widget.isFullscreen ? 14 : 6) + safePad.right,
                                 14,
                               ),
                               decoration: const BoxDecoration(
@@ -857,6 +1249,8 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                     onPressed: () {
                                       if (widget.isFullscreen) {
                                         widget.onToggleFullscreen();
+                                      } else if (widget.isTheaterMode && widget.onToggleTheaterMode != null) {
+                                        widget.onToggleTheaterMode!.call();
                                       } else {
                                         widget.onBack();
                                       }
@@ -877,6 +1271,47 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                       ),
                                     ),
                                   ),
+                                  if (widget.onToggleFollow != null)
+                                    MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: GestureDetector(
+                                        onTap: () {
+                                          widget.onToggleFollow?.call();
+                                          _resetAutoHide();
+                                        },
+                                        child: Container(
+                                          margin: const EdgeInsets.only(right: 6),
+                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                          decoration: BoxDecoration(
+                                            color: widget.isFollowed ? const Color(0x55FF5C8D) : const Color(0x55000000),
+                                            borderRadius: BorderRadius.circular(14),
+                                            border: Border.all(
+                                              color: widget.isFollowed ? SakuraColors.pink : const Color(0x44FFFFFF),
+                                              width: 0.8,
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                widget.isFollowed ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                                                color: widget.isFollowed ? SakuraColors.pink : Colors.white,
+                                                size: 13,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                widget.isFollowed ? '已追番' : '追番',
+                                                style: TextStyle(
+                                                  color: widget.isFollowed ? SakuraColors.pink : Colors.white,
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                                   if (enhanceActive)
                                     GestureDetector(
                                       onTap: () => _openPanel(_PanelMode.enhance),
@@ -915,6 +1350,24 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                       child: Text(_resizeLabel, style: const TextStyle(color: Colors.white, fontSize: 11)),
                                     ),
                                   ),
+                                  if (!isDesktopPlatform && widget.isFullscreen && _clockText.isNotEmpty)
+                                    Container(
+                                      margin: const EdgeInsets.only(right: 6),
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0x55000000),
+                                        borderRadius: BorderRadius.circular(5),
+                                      ),
+                                      child: Text(
+                                        _clockText,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          fontFeatures: [FontFeature.tabularFigures()],
+                                        ),
+                                      ),
+                                    ),
                                   IconButton(
                                     onPressed: () {
                                       widget.onReload();
@@ -929,10 +1382,10 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                             // 底栏（进度条与时间通过 ValueListenableBuilder 局部刷新，不重建视频与顶部）
                             Container(
                               padding: EdgeInsets.fromLTRB(
-                                widget.isFullscreen ? 18 : 10,
-                                12,
-                                widget.isFullscreen ? 18 : 10,
-                                widget.isFullscreen ? 12 : 6,
+                                (widget.isFullscreen ? 18 : 10) + safePad.left,
+                                10,
+                                (widget.isFullscreen ? 18 : 10) + safePad.right,
+                                (widget.isFullscreen ? 10 : 4) + safePad.bottom,
                               ),
                               decoration: const BoxDecoration(
                                 gradient: LinearGradient(
@@ -944,40 +1397,47 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  ValueListenableBuilder<_ProgressSnapshot>(
-                                    valueListenable: _progressNotifier,
-                                    builder: (_, snap, __) {
-                                      final disp = snap.isScrubbing ? snap.scrubPos : snap.position;
-                                      final safeMs = snap.duration.inMilliseconds.clamp(1, 86400 * 10000);
-                                      return BiliSeekBar(
-                                        progress: disp.inMilliseconds / safeMs,
-                                        buffered: snap.buffered.inMilliseconds / safeMs,
-                                        isScrubbing: snap.isScrubbing,
-                                        onScrubUpdate: (frac) {
-                                          _progressNotifier.value = snap.copyWith(
-                                            isScrubbing: true,
-                                            scrubPos: Duration(milliseconds: (frac * safeMs).round()),
-                                          );
-                                          _resetAutoHide();
-                                        },
-                                        onScrubEnd: () {
-                                          final latest = _progressNotifier.value;
-                                          widget.player.seek(latest.scrubPos);
-                                          _progressNotifier.value = latest.copyWith(
-                                            position: latest.scrubPos,
-                                            isScrubbing: false,
-                                          );
-                                          _resetAutoHide();
-                                        },
-                                      );
-                                    },
+                                  RepaintBoundary(
+                                    child: ValueListenableBuilder<_ProgressSnapshot>(
+                                      valueListenable: _progressNotifier,
+                                      builder: (_, snap, __) {
+                                        final disp = snap.isScrubbing ? snap.scrubPos : snap.position;
+                                        final safeMs = snap.duration.inMilliseconds.clamp(1, 86400 * 10000);
+                                        return BiliSeekBar(
+                                          progress: disp.inMilliseconds / safeMs,
+                                          buffered: snap.buffered.inMilliseconds / safeMs,
+                                          duration: snap.duration,
+                                          isScrubbing: snap.isScrubbing,
+                                          onScrubUpdate: (frac) {
+                                            _progressNotifier.value = snap.copyWith(
+                                              isScrubbing: true,
+                                              scrubPos: Duration(milliseconds: (frac * safeMs).round()),
+                                            );
+                                            _resetAutoHide();
+                                          },
+                                          onScrubEnd: () {
+                                            final latest = _progressNotifier.value;
+                                            widget.player.seek(latest.scrubPos);
+                                            _progressNotifier.value = latest.copyWith(
+                                              position: latest.scrubPos,
+                                              isScrubbing: false,
+                                            );
+                                            _resetAutoHide();
+                                          },
+                                        );
+                                      },
+                                    ),
                                   ),
                                   Row(
                                     children: [
                                       IconButton(
-                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        constraints: BoxConstraints(
+                                          minWidth: isDesktopPlatform ? 32 : 38,
+                                          minHeight: isDesktopPlatform ? 32 : 38,
+                                        ),
                                         padding: EdgeInsets.zero,
                                         onPressed: () {
+                                          if (!isDesktopPlatform) HapticFeedback.selectionClick();
                                           widget.player.playOrPause();
                                           _resetAutoHide();
                                         },
@@ -987,24 +1447,29 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                           size: 22,
                                         ),
                                       ),
-                                      if (widget.hasNextEpisode)
+                                      if (widget.hasNextEpisode && !isCompactMobile)
                                         IconButton(
-                                          constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                                          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                                           padding: EdgeInsets.zero,
                                           onPressed: () {
+                                            if (!isDesktopPlatform) HapticFeedback.selectionClick();
                                             widget.onNextEpisode();
                                             _resetAutoHide();
                                           },
                                           icon: const Icon(Icons.skip_next, color: Colors.white, size: 20),
                                         ),
-                                      const SizedBox(width: 4),
+                                      const SizedBox(width: 2),
                                       ValueListenableBuilder<_ProgressSnapshot>(
                                         valueListenable: _progressNotifier,
                                         builder: (_, snap, __) {
                                           final disp = snap.isScrubbing ? snap.scrubPos : snap.position;
                                           return Text(
                                             '${_formatDur(disp)} / ${_formatDur(snap.duration)}',
-                                            style: const TextStyle(color: Color(0xEEFFFFFF), fontSize: 11),
+                                            style: TextStyle(
+                                              color: const Color(0xEEFFFFFF),
+                                              fontSize: isCompactMobile ? 10.5 : 11,
+                                              fontFeatures: const [FontFeature.tabularFigures()],
+                                            ),
                                           );
                                         },
                                       ),
@@ -1012,36 +1477,80 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                       _barButton(
                                         '画质',
                                         active: enhanceActive,
+                                        compact: isCompactMobile,
                                         onTap: () => _openPanel(_PanelMode.enhance),
                                       ),
                                       _barButton(
                                         _speed == 1.0 ? '倍速' : '${_speed}x',
                                         active: _speed != 1.0,
+                                        compact: isCompactMobile,
                                         onTap: () => _openPanel(_PanelMode.speed),
                                       ),
                                       if (widget.sources.isNotEmpty)
                                         _barButton(
                                           widget.sources.length > 1 ? '线路${widget.currentSourceIdx + 1}' : '线路',
                                           active: false,
+                                          compact: isCompactMobile,
                                           onTap: () => _openPanel(_PanelMode.sources),
                                         ),
-                                      if (widget.isFullscreen && widget.episodes.isNotEmpty)
+                                      if ((widget.isFullscreen || widget.isTheaterMode) && widget.episodes.isNotEmpty)
                                         _barButton(
                                           '选集',
                                           active: false,
+                                          compact: isCompactMobile,
                                           onTap: () => _openPanel(_PanelMode.episodes),
                                         ),
+                                      if (isDesktopPlatform)
+                                        _BiliVolumeControl(
+                                          volume: _volState.volume,
+                                          onChanged: (v) {
+                                            _applyVolume(v, showHud: false);
+                                            _resetAutoHide();
+                                          },
+                                          onToggleMute: () {
+                                            _toggleMute(showHud: false);
+                                            _resetAutoHide();
+                                          },
+                                          onPopoverChanged: (open) {
+                                            _volumePopoverOpen = open;
+                                            if (open) {
+                                              _hideTimer?.cancel();
+                                            } else {
+                                              _resetAutoHide();
+                                            }
+                                          },
+                                        ),
+                                      if (isDesktopPlatform && widget.onToggleTheaterMode != null)
+                                        IconButton(
+                                          tooltip: widget.isTheaterMode ? '退出窗口全屏 (T)' : '窗口全屏 / 剧场模式 (T)',
+                                          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                          padding: EdgeInsets.zero,
+                                          onPressed: () {
+                                            widget.onToggleTheaterMode!.call();
+                                            _resetAutoHide();
+                                          },
+                                          icon: Icon(
+                                            widget.isTheaterMode ? Icons.vertical_split_rounded : Icons.crop_landscape_rounded,
+                                            color: widget.isTheaterMode && !widget.isFullscreen ? SakuraColors.pink : Colors.white,
+                                            size: 19,
+                                          ),
+                                        ),
                                       IconButton(
-                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        tooltip: widget.isFullscreen ? '退出视频全屏 (F)' : '视频全屏 (F)',
+                                        constraints: BoxConstraints(
+                                          minWidth: isDesktopPlatform ? 32 : 38,
+                                          minHeight: isDesktopPlatform ? 32 : 38,
+                                        ),
                                         padding: EdgeInsets.zero,
                                         onPressed: () {
+                                          if (!isDesktopPlatform) HapticFeedback.selectionClick();
                                           widget.onToggleFullscreen();
                                           _resetAutoHide();
                                         },
                                         icon: Icon(
-                                          widget.isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
-                                          color: Colors.white,
-                                          size: 20,
+                                          widget.isFullscreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+                                          color: widget.isFullscreen ? SakuraColors.pink : Colors.white,
+                                          size: 21,
                                         ),
                                       ),
                                     ],
@@ -1053,17 +1562,74 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         ),
                       ),
                     ),
+                    ),
 
-                    // 8. 全屏 / Windows 桌面端右侧半透明侧边抽屉
+                    // 7.5 B 站风格续播轻提示胶囊（左下角，不遮挡底栏）
+                    if (widget.resumeBannerText != null && widget.resumeBannerText!.isNotEmpty && _panel == _PanelMode.none)
+                      Positioned(
+                        left: 14,
+                        bottom: 66,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xD9141620),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0x33FFFFFF), width: 0.8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (widget.onDismissResumeBanner != null) ...[
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    onTap: widget.onDismissResumeBanner,
+                                    child: const Icon(Icons.close, color: SakuraColors.textSecondary, size: 14),
+                                  ),
+                                ),
+                                const SizedBox(width: 7),
+                              ],
+                              Text(
+                                widget.resumeBannerText!,
+                                style: const TextStyle(color: Colors.white, fontSize: 12),
+                              ),
+                              if (widget.onRestartFromBeginning != null) ...[
+                                const SizedBox(width: 10),
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    onTap: widget.onRestartFromBeginning,
+                                    child: const Text(
+                                      '从头播放',
+                                      style: TextStyle(
+                                        color: SakuraColors.pink,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+
+                    // 8. 全屏 / Windows 桌面端右侧半透明侧边抽屉（适配安全区）
                     if (_panel != _PanelMode.none)
                       Positioned(
                         top: 0,
                         bottom: 0,
                         right: 0,
-                        width: 296,
+                        width: 296 + safePad.right,
                         child: Container(
                           color: const Color(0xEB11131B),
-                          padding: const EdgeInsets.all(14),
+                          padding: EdgeInsets.fromLTRB(
+                            14,
+                            14 + safePad.top,
+                            14 + safePad.right,
+                            14 + safePad.bottom,
+                          ),
                           child: _buildPanelContent(
                             mode: _panel,
                             onClose: () => setState(() => _panel = _PanelMode.none),
@@ -1074,8 +1640,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                   ],
                 ),
               ),
-            ),
-          );
+            );
         },
       ),
     );
@@ -1135,18 +1700,27 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     );
   }
 
-  Widget _barButton(String text, {required bool active, required VoidCallback onTap}) {
+  Widget _barButton(
+    String text, {
+    required bool active,
+    bool compact = false,
+    required VoidCallback onTap,
+  }) {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
-        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          if (!isDesktopPlatform) HapticFeedback.selectionClick();
+          onTap();
+        },
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+          padding: EdgeInsets.symmetric(horizontal: compact ? 5.5 : 7, vertical: isDesktopPlatform ? 4 : 8),
           child: Text(
             text,
             style: TextStyle(
               color: active ? SakuraColors.pink : Colors.white,
-              fontSize: 12,
+              fontSize: compact ? 11.5 : 12,
               fontWeight: active ? FontWeight.bold : FontWeight.w500,
             ),
           ),
@@ -1180,7 +1754,11 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       mainAxisSize: MainAxisSize.min,
       children: [
         Icon(
-          _dragMode == _DragMode.brightness ? Icons.brightness_6 : Icons.volume_up,
+          _dragMode == _DragMode.brightness
+              ? Icons.brightness_6
+              : (_hudPercent <= 0.001
+                  ? Icons.volume_off_rounded
+                  : (_hudPercent < 0.5 ? Icons.volume_down_rounded : Icons.volume_up_rounded)),
           color: SakuraColors.pink,
           size: 20,
         ),
@@ -1198,7 +1776,10 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
           ),
         ),
         const SizedBox(width: 8),
-        Text('${(_hudPercent * 100).round()}%', style: const TextStyle(color: Colors.white, fontSize: 12)),
+        Text(
+          _dragMode == _DragMode.volume && _hudPercent <= 0.001 ? '静音' : '${(_hudPercent * 100).round()}%',
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+        ),
       ],
     );
   }
@@ -1361,8 +1942,16 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // 60帧平滑插帧卡片（iOS 走原生 VideoToolbox 直通，默认不注入 lavfi 防精简 libmpv 报错）
-                  if (!Platform.isIOS) ...[
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 10),
+                    child: Text(
+                      '所有画质与交互配置修改后均自动持久化保存，作为后续播放的默认设置。',
+                      style: TextStyle(color: SakuraColors.textSecondary, fontSize: 11),
+                    ),
+                  ),
+                  // 60帧平滑插帧卡片（仅 Android 原生 SurfaceView vo=gpu 支持 GPU 插帧；
+                  // Windows/macOS/Linux/iOS 走离屏 vo=libmpv 原生硬解直通，避免精简 FFmpeg 缺滤镜踢轨黑屏或高刷屏 2x 加速）
+                  if (Platform.isAndroid) ...[
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
@@ -1451,12 +2040,22 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         color: const Color(0x18FFFFFF),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Column(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('iOS VideoToolbox 原生硬解已开启', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
-                          SizedBox(height: 3),
-                          Text('当前使用 Apple 零拷贝硬解直通与音频主时钟同步，保障流畅播放与低发热。', style: TextStyle(color: SakuraColors.textSecondary, fontSize: 11)),
+                          Text(
+                            Platform.isIOS
+                                ? 'iOS VideoToolbox 原生硬解已开启'
+                                : '桌面端原生硬解与音频主时钟同步已开启',
+                            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            Platform.isIOS
+                                ? '当前使用 Apple 零拷贝硬解直通与音频主时钟同步，保障流畅播放与低发热。'
+                                : '当前使用 Direct3D/ANGLE 硬件加速直通与 audio 同步，保障原速流畅播放且不触发高刷加速。',
+                            style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 11),
+                          ),
                         ],
                       ),
                     ),
@@ -1536,6 +2135,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                 child: GestureDetector(
                                   onTap: () {
                                     setState(() => _doubleTapStepSec = sec);
+                                    widget.onChangeDoubleTapStep?.call(sec);
                                     onRefreshPanel();
                                   },
                                   child: Container(
@@ -1563,11 +2163,48 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       ],
                     ),
                   ),
+                  if (!isDesktopPlatform && widget.onChangeAllowBackgroundAudio != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0x18FFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('切后台继续播放音频', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+                                SizedBox(height: 2),
+                                Text(
+                                  '默认关闭：切换应用或锁屏时自动暂停并立即保存观看进度',
+                                  style: TextStyle(color: SakuraColors.textSecondary, fontSize: 11),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Switch(
+                            value: widget.allowBackgroundAudio,
+                            activeThumbColor: Colors.white,
+                            activeTrackColor: SakuraColors.pink,
+                            onChanged: (v) {
+                              widget.onChangeAllowBackgroundAudio?.call(v);
+                              onRefreshPanel();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (isDesktopPlatform) ...[
                     const SizedBox(height: 12),
                     Text(
-                      '桌面快捷键：Space 暂停/播放 · ←/→ 快进退 ${_doubleTapStepSec}s · ↑/↓ 滚轮音量 · F 全屏 · N 下一集',
-                      style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 11),
+                      '桌面快捷键：Space/K 暂停播放 · A/← 后退 ${_doubleTapStepSec}s · 短按 D/→ 快进 ${_doubleTapStepSec}s · 长按 D/→ 2.0x 倍速 · ↑/↓ 音量 · M 静音 · [/] 倍速 · 0~9 跳转 · T 窗口全屏 · F 视频全屏 · N 下一集',
+                      style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 11, height: 1.45),
                     ),
                   ],
                 ],
@@ -1577,6 +2214,278 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       ],
     );
   }
+}
+
+/// B 站同款底部控制栏音量按钮 + 悬浮弹出竖向音量滑块：
+/// - 单击图标：静音 / 恢复静音前音量
+/// - 鼠标悬停图标或弹出的竖向音量条：显示带数字百分比与可拖拽滑块的玻璃胶囊，
+///   且仅在悬停于此区域时滚轮上下滚动才精细调整音量（±5%）
+class _BiliVolumeControl extends StatefulWidget {
+  final double volume;
+  final ValueChanged<double> onChanged;
+  final VoidCallback onToggleMute;
+  final ValueChanged<bool> onPopoverChanged;
+
+  const _BiliVolumeControl({
+    required this.volume,
+    required this.onChanged,
+    required this.onToggleMute,
+    required this.onPopoverChanged,
+  });
+
+  @override
+  State<_BiliVolumeControl> createState() => _BiliVolumeControlState();
+}
+
+class _BiliVolumeControlState extends State<_BiliVolumeControl> {
+  final LayerLink _layerLink = LayerLink();
+  OverlayEntry? _entry;
+  Timer? _closeTimer;
+  bool _hoverIcon = false;
+  bool _hoverPopup = false;
+  bool _dragging = false;
+
+  IconData get _icon {
+    if (widget.volume <= 0.01) return Icons.volume_off_rounded;
+    if (widget.volume < 50.0) return Icons.volume_down_rounded;
+    return Icons.volume_up_rounded;
+  }
+
+  @override
+  void didUpdateWidget(covariant _BiliVolumeControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_entry != null && (oldWidget.volume - widget.volume).abs() > 0.05) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _entry?.markNeedsBuild();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _closeTimer?.cancel();
+    _removeOverlay(notify: false);
+    super.dispose();
+  }
+
+  void _openOverlay() {
+    _closeTimer?.cancel();
+    if (_entry != null) {
+      _entry!.markNeedsBuild();
+      return;
+    }
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) return;
+
+    _entry = OverlayEntry(
+      builder: (_) => Positioned(
+        width: 44,
+        child: CompositedTransformFollower(
+          link: _layerLink,
+          showWhenUnlinked: false,
+          targetAnchor: Alignment.topCenter,
+          followerAnchor: Alignment.bottomCenter,
+          offset: const Offset(0, -4),
+          child: Material(
+            color: Colors.transparent,
+            child: MouseRegion(
+              onEnter: (_) {
+                _hoverPopup = true;
+                _closeTimer?.cancel();
+              },
+              onExit: (_) {
+                _hoverPopup = false;
+                _scheduleClose();
+              },
+              child: Listener(
+                onPointerSignal: _onWheel,
+                child: Container(
+                  width: 44,
+                  padding: const EdgeInsets.fromLTRB(0, 10, 0, 12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xEC131624),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0x33FFFFFF), width: 0.9),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x77000000), blurRadius: 14, offset: Offset(0, 6)),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${widget.volume.round()}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _VerticalVolumeSlider(
+                        value: (widget.volume / 100.0).clamp(0.0, 1.0),
+                        onDragStateChanged: (d) {
+                          _dragging = d;
+                          if (!d) _scheduleClose();
+                        },
+                        onChanged: (frac) {
+                          widget.onChanged((frac * 100.0).clamp(0.0, 100.0));
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    overlay.insert(_entry!);
+    widget.onPopoverChanged(true);
+  }
+
+  void _scheduleClose() {
+    _closeTimer?.cancel();
+    _closeTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!_hoverIcon && !_hoverPopup && !_dragging) {
+        _removeOverlay(notify: true);
+      }
+    });
+  }
+
+  void _removeOverlay({required bool notify}) {
+    if (_entry != null) {
+      _entry!.remove();
+      _entry = null;
+      if (notify) widget.onPopoverChanged(false);
+    }
+  }
+
+  void _onWheel(PointerSignalEvent event) {
+    if (event is PointerScrollEvent) {
+      final delta = event.scrollDelta.dy < 0 ? 5.0 : -5.0;
+      widget.onChanged((widget.volume + delta).clamp(0.0, 100.0));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return CompositedTransformTarget(
+      link: _layerLink,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) {
+          _hoverIcon = true;
+          _openOverlay();
+        },
+        onExit: (_) {
+          _hoverIcon = false;
+          _scheduleClose();
+        },
+        child: Listener(
+          onPointerSignal: _onWheel,
+          child: IconButton(
+            tooltip: widget.volume <= 0.01 ? '取消静音 (M)' : '静音 (M) · 悬停调节音量',
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            padding: EdgeInsets.zero,
+            onPressed: widget.onToggleMute,
+            icon: Icon(
+              _icon,
+              color: widget.volume <= 0.01 ? SakuraColors.pink : Colors.white,
+              size: 19,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VerticalVolumeSlider extends StatelessWidget {
+  final double value;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<bool> onDragStateChanged;
+
+  const _VerticalVolumeSlider({
+    required this.value,
+    required this.onChanged,
+    required this.onDragStateChanged,
+  });
+
+  static const double _trackHeight = 96.0;
+
+  void _updateFromLocalY(double dy) {
+    final frac = (1.0 - (dy / _trackHeight)).clamp(0.0, 1.0);
+    onChanged(frac);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (d) => _updateFromLocalY(d.localPosition.dy),
+        onVerticalDragStart: (d) {
+          onDragStateChanged(true);
+          _updateFromLocalY(d.localPosition.dy);
+        },
+        onVerticalDragUpdate: (d) => _updateFromLocalY(d.localPosition.dy),
+        onVerticalDragEnd: (_) => onDragStateChanged(false),
+        onVerticalDragCancel: () => onDragStateChanged(false),
+        child: SizedBox(
+          width: 32,
+          height: _trackHeight,
+          child: CustomPaint(
+            painter: _VerticalVolumePainter(value: value),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VerticalVolumePainter extends CustomPainter {
+  final double value;
+  const _VerticalVolumePainter({required this.value});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const trackW = 4.0;
+    const thumbR = 5.5;
+    final cx = size.width / 2;
+    const topY = thumbR;
+    final bottomY = size.height - thumbR;
+    final usable = (bottomY - topY).clamp(1.0, double.infinity);
+
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTRB(cx - trackW / 2, topY, cx + trackW / 2, bottomY),
+        const Radius.circular(trackW / 2),
+      ),
+      Paint()..color = const Color(0x44FFFFFF),
+    );
+
+    final fillTop = bottomY - usable * value;
+    if (bottomY > fillTop) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTRB(cx - trackW / 2, fillTop, cx + trackW / 2, bottomY),
+          const Radius.circular(trackW / 2),
+        ),
+        Paint()..color = SakuraColors.pink,
+      );
+    }
+
+    canvas.drawCircle(Offset(cx, fillTop), thumbR + 2.5, Paint()..color = const Color(0x44FF5C8D));
+    canvas.drawCircle(Offset(cx, fillTop), thumbR, Paint()..color = Colors.white);
+    canvas.drawCircle(Offset(cx, fillTop), thumbR - 1.8, Paint()..color = SakuraColors.pink);
+  }
+
+  @override
+  bool shouldRepaint(covariant _VerticalVolumePainter old) => (old.value - value).abs() > 0.001;
 }
 
 /// 辅助函数：将硬解、秒播缓存、秒跳 Seek、三端安全 60 帧插帧与 Anime4K 着色器写入 libmpv
@@ -1628,9 +2537,9 @@ Future<void> applyMpvEnhancements(
     return;
   }
 
-  // 2) Windows / Android 管线
+  // 2) Windows / Android / 桌面端管线
   final isOffscreenVo = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
-  final needsCopyHwdec = anime4kMode != Anime4kMode.off || (isOffscreenVo && interpolationEnabled);
+  final needsCopyHwdec = anime4kMode != Anime4kMode.off;
 
   await safeSet('hwdec', needsCopyHwdec ? 'auto-copy-safe' : 'auto-safe');
   await safeSet('tls-verify', 'no');
@@ -1647,17 +2556,13 @@ Future<void> applyMpvEnhancements(
   await safeSet('vd-lavc-threads', '0');
 
   if (isOffscreenVo) {
+    // Windows/macOS/Linux 使用 vo=libmpv 离屏纹理渲染，且 media_kit 内置精简 FFmpeg
+    // 未编译 framerate 滤镜（下发 lavfi=[framerate=...] 会导致视频轨被直接踢掉黑屏），
+    // 故严守 video-sync=audio + 清空 vf，保障 100% 稳定原速出画。
     await safeSet('interpolation', 'no');
     await safeSet('video-sync', 'audio');
     await safeSet('video-timing-offset', '0');
-    if (interpolationEnabled) {
-      final vf = interpolationMode == InterpolationMode.oversample
-          ? 'lavfi=[framerate=fps=60:interp_start=64:interp_end=192:scene=12]'
-          : 'lavfi=[framerate=fps=60:interp_start=0:interp_end=255:scene=12]';
-      await safeSet('vf', vf);
-    } else {
-      await safeSet('vf', '');
-    }
+    await safeSet('vf', '');
   } else {
     await safeSet('vf', '');
     if (interpolationEnabled) {

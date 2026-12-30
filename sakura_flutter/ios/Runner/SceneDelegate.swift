@@ -5,8 +5,11 @@ import UIKit
 class SceneDelegate: FlutterSceneDelegate {
   override func sceneWillEnterForeground(_ scene: UIScene) {
     super.sceneWillEnterForeground(scene)
-    let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
-    try? session.setActive(true)
+    AppDelegate.configureAudioSession()
+  }
+
+  override func sceneWillResignActive(_ scene: UIScene) {
+    AppDelegate.restoreBrightnessIfNeeded()
+    super.sceneWillResignActive(scene)
   }
 }

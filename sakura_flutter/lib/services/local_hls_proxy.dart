@@ -38,11 +38,14 @@ class LocalHlsProxy {
 
   // 有序分片链（当前分片 URL -> 下一个分片 URL）用于精准后台预取
   final Map<String, String> _nextSegmentMap = {};
-  // 下一分片预取内存缓存（最多缓存 2 个分片，每片 <= 12MB，消费即删，零内存泄漏）
+  // 下一分片预取内存缓存（前瞻最多 2 步、最多 4 个分片、总内存 <= 36MB，消费即删，零内存泄漏）
   final LinkedHashMap<String, _CachedPayload> _prefetchCache = LinkedHashMap();
   final Set<String> _prefetchInFlight = {};
-  static const int _maxPrefetchSegments = 2;
+  int _prefetchTotalBytes = 0;
+  static final int _maxPrefetchSegments = (Platform.isAndroid || Platform.isIOS) ? 3 : 4;
   static const int _maxPrefetchBytes = 12 * 1024 * 1024;
+  static final int _maxPrefetchTotalBytes =
+      (Platform.isAndroid || Platform.isIOS) ? 20 * 1024 * 1024 : 36 * 1024 * 1024;
 
   Future<int> ensureStarted() async {
     if (_server != null && _port > 0) {
@@ -84,9 +87,17 @@ class LocalHlsProxy {
   void clearPrefetch() {
     _prefetchCache.clear();
     _prefetchInFlight.clear();
+    _prefetchTotalBytes = 0;
     if (_nextSegmentMap.length > 2000) {
       _nextSegmentMap.clear();
     }
+  }
+
+  /// 系统内存紧张（iOS Jetsam / Android LowMemory）时立即释放全部缓存
+  void handleMemoryPressure() {
+    clearPrefetch();
+    _metaCache.clear();
+    _nextSegmentMap.clear();
   }
 
   _CachedPayload? _getMeta(String key) {
@@ -107,10 +118,31 @@ class LocalHlsProxy {
     }
   }
 
-  void _schedulePrefetchNext(String currentUrl) {
-    final nextUrl = _nextSegmentMap[currentUrl];
-    if (nextUrl == null || nextUrl.isEmpty) return;
-    if (_prefetchCache.containsKey(nextUrl) || _prefetchInFlight.contains(nextUrl)) return;
+  void _evictPrefetchIfNeeded() {
+    while (_prefetchCache.length > _maxPrefetchSegments ||
+        (_prefetchTotalBytes > _maxPrefetchTotalBytes && _prefetchCache.isNotEmpty)) {
+      final oldestKey = _prefetchCache.keys.first;
+      final removed = _prefetchCache.remove(oldestKey);
+      if (removed != null) {
+        _prefetchTotalBytes = (_prefetchTotalBytes - removed.bytes.length).clamp(0, 1 << 30);
+      }
+    }
+  }
+
+  void _schedulePrefetchNext(String currentUrl, {int depth = 2}) {
+    var cursor = currentUrl;
+    for (var step = 0; step < depth; step++) {
+      final nextUrl = _nextSegmentMap[cursor];
+      if (nextUrl == null || nextUrl.isEmpty) break;
+      cursor = nextUrl;
+      if (_prefetchCache.containsKey(nextUrl) || _prefetchInFlight.contains(nextUrl)) {
+        continue;
+      }
+      _startSinglePrefetch(nextUrl);
+    }
+  }
+
+  void _startSinglePrefetch(String nextUrl) {
     _prefetchInFlight.add(nextUrl);
 
     unawaited(() async {
@@ -139,15 +171,18 @@ class LocalHlsProxy {
         }
         if (tooLarge) return;
         final ct = resp.headers.contentType?.mimeType ?? 'video/mp2t';
-        _prefetchCache.remove(nextUrl);
+        final data = bb.takeBytes();
+        final prev = _prefetchCache.remove(nextUrl);
+        if (prev != null) {
+          _prefetchTotalBytes = (_prefetchTotalBytes - prev.bytes.length).clamp(0, 1 << 30);
+        }
         _prefetchCache[nextUrl] = _CachedPayload(
-          bb.takeBytes(),
+          data,
           ct,
           DateTime.now().millisecondsSinceEpoch,
         );
-        while (_prefetchCache.length > _maxPrefetchSegments) {
-          _prefetchCache.remove(_prefetchCache.keys.first);
-        }
+        _prefetchTotalBytes += data.length;
+        _evictPrefetchIfNeeded();
       } catch (_) {
       } finally {
         _prefetchInFlight.remove(nextUrl);
@@ -180,10 +215,12 @@ class LocalHlsProxy {
           return;
         }
 
-        // 2) 命中下一分片预取缓存：0ms 内存秒吐，同时触发再下一片预取
+        // 2) 命中下一分片预取缓存：0ms 内存秒吐，同时前瞻预取后续 2 片
         final segHit = _prefetchCache.remove(target);
         if (segHit != null) {
+          _prefetchTotalBytes = (_prefetchTotalBytes - segHit.bytes.length).clamp(0, 1 << 30);
           _schedulePrefetchNext(target);
+          req.response.persistentConnection = true;
           req.response.statusCode = HttpStatus.ok;
           req.response.headers.set(HttpHeaders.contentTypeHeader, segHit.contentType);
           req.response.headers.contentLength = segHit.bytes.length;
@@ -250,6 +287,7 @@ class LocalHlsProxy {
         req.response.add(outBytes);
         await req.response.close();
       } else {
+        req.response.persistentConnection = true;
         req.response.statusCode = upstreamResp.statusCode;
         req.response.headers.set(HttpHeaders.contentTypeHeader, ct);
         if (upstreamResp.contentLength >= 0) {

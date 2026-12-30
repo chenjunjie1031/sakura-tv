@@ -1,0 +1,11 @@
+# Keep Flutter wrapper and media_kit / libmpv JNI symbols intact for release builds
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class com.alexmercerind.** { *; }
+-keep class dev.openj9.** { *; }
+-keep class com.sakuratv.sakura_tv.** { *; }
+-dontwarn com.alexmercerind.**

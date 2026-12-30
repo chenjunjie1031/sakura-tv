@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import '../models/models.dart';
@@ -105,11 +106,16 @@ class YhdmtvRepository {
     }
   }
 
-  // 1. 首页
+  // 1. 首页（HTML DOM 解析放入后台 Isolate，保障首帧与滚动 0ms 主线程卡顿）
   Future<HomeData> getHome() async {
     final res = await _http.get('/');
     if (res.statusCode != 200) throw Exception('首页加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseHomeHtml(body));
+  }
+
+  static HomeData _parseHomeHtml(String html) {
+    final doc = html_parser.parse(html);
 
     final banners = <BannerItem>[];
     for (final slide in doc.querySelectorAll('.swiper-big .swiper-slide')) {
@@ -158,33 +164,43 @@ class YhdmtvRepository {
     return HomeData(banners: banners, hotKeywords: hotKeywords, sections: sections);
   }
 
-  // 2. 今日更新
+  // 2. 今日更新（后台 Isolate 解析）
   Future<PagedAnimeResult> getTodayUpdates({int page = 1}) async {
     final res = await _http.get('/vod/todayup/$page');
     if (res.statusCode != 200) throw Exception('今日更新加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseTodayUpdatesHtml(body, page));
+  }
+
+  static PagedAnimeResult _parseTodayUpdatesHtml(String html, int page) {
+    final doc = html_parser.parse(html);
     final items = _parsePosterCards(doc);
     final pages = RegExp(r'href="/vod/todayup/(\d+)"')
-        .allMatches(res.body)
+        .allMatches(html)
         .map((m) => int.parse(m.group(1)!))
         .toList();
     final totalPages = pages.isEmpty ? page : pages.reduce((a, b) => a > b ? a : b);
     return PagedAnimeResult(page: page, totalPages: totalPages, total: items.length, items: items);
   }
 
-  // 3. 分类/年份筛选
+  // 3. 分类/年份筛选（后台 Isolate 解析）
   Future<PagedAnimeResult> getVodList({required int categoryId, int yearId = 0, int page = 1}) async {
     final res = await _http.get('/vod/$page/$categoryId/0/$yearId/0/0/0/0');
     if (res.statusCode != 200) throw Exception('片库加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseVodListHtml(body, categoryId, yearId, page));
+  }
+
+  static PagedAnimeResult _parseVodListHtml(String html, int categoryId, int yearId, int page) {
+    final doc = html_parser.parse(html);
     final items = _parsePosterCards(doc);
     var totalPages = int.tryParse(
-          RegExp(r'href="/vod/(\d+)/\d+/[^"]*"[^>]*title="尾页"').firstMatch(res.body)?.group(1) ?? '',
+          RegExp(r'href="/vod/(\d+)/\d+/[^"]*"[^>]*title="尾页"').firstMatch(html)?.group(1) ?? '',
         ) ??
         0;
     if (totalPages == 0) {
       final nums = RegExp('href="/vod/(\\d+)/$categoryId/0/$yearId/0/0/0/0"')
-          .allMatches(res.body)
+          .allMatches(html)
           .map((m) => int.parse(m.group(1)!))
           .toList();
       totalPages = nums.isEmpty ? page : nums.reduce((a, b) => a > b ? a : b);
@@ -240,7 +256,14 @@ class YhdmtvRepository {
 
     final res = await _http.get('/v/$vodId/$categoryId');
     if (res.statusCode != 200) throw Exception('详情加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    final result = await Isolate.run(() => _parseDetailHtml(body, vodId, categoryId));
+    _detailCache[key] = _CacheEntry(result, now);
+    return result;
+  }
+
+  static AnimeDetail _parseDetailHtml(String html, int vodId, int categoryId) {
+    final doc = html_parser.parse(html);
 
     var ldYear = '';
     var ldDesc = '';
@@ -310,7 +333,7 @@ class YhdmtvRepository {
       }
     }
 
-    final result = AnimeDetail(
+    return AnimeDetail(
       id: vodId,
       categoryId: categoryId,
       categoryName: SiteConstants.categoryMap[categoryId] ?? '',
@@ -327,8 +350,6 @@ class YhdmtvRepository {
       playLines: lines,
       related: related,
     );
-    _detailCache[key] = _CacheEntry(result, now);
-    return result;
   }
 
   // 6 & 7 & 8. 播放票据 + 过滤蜜罐 + 并发解析 + 并发 2.5s 活源排序
@@ -516,11 +537,16 @@ class YhdmtvRepository {
     );
   }
 
-  // 9. 热榜
+  // 9. 热榜（后台 Isolate 解析）
   Future<List<RankItem>> getRank({int type = 1, int sub = 0}) async {
     final res = await _http.get('/rank/$type/$sub');
     if (res.statusCode != 200) throw Exception('热榜加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseRankHtml(body));
+  }
+
+  static List<RankItem> _parseRankHtml(String html) {
+    final doc = html_parser.parse(html);
     final items = <RankItem>[];
     final cards = doc.querySelectorAll('.module-card-item.module-item');
     for (var i = 0; i < cards.length; i++) {
@@ -557,11 +583,16 @@ class YhdmtvRepository {
     return items;
   }
 
-  // 10. 专题列表与详情
+  // 10. 专题列表与详情（后台 Isolate 解析）
   Future<List<TopicItem>> getTopics({int page = 1}) async {
     final res = await _http.get('/topic/$page');
     if (res.statusCode != 200) throw Exception('专题加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseTopicsHtml(body));
+  }
+
+  static List<TopicItem> _parseTopicsHtml(String html) {
+    final doc = html_parser.parse(html);
     final seen = <int>{};
     final result = <TopicItem>[];
     for (final a in doc.querySelectorAll('a[href^="/topic/detail/"]')) {
@@ -594,15 +625,22 @@ class YhdmtvRepository {
     }
     final res = await _http.get('/topic/detail/$topicId/$page');
     if (res.statusCode != 200) throw Exception('专题详情加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    final td = await Isolate.run(() => _parseTopicDetailHtml(body, topicId, page));
+    _topicCache[key] = _CacheEntry(td, now);
+    return td;
+  }
+
+  static TopicDetail _parseTopicDetailHtml(String html, int topicId, int page) {
+    final doc = html_parser.parse(html);
     final title = doc.querySelector('h1')?.text.trim() ?? '';
     final desc = doc.querySelector('meta[name="description"]')?.attributes['content'] ?? '';
     final items = _parsePosterCards(doc);
     final pages = RegExp('href="/topic/detail/$topicId/(\\d+)"')
-        .allMatches(res.body)
+        .allMatches(html)
         .map((m) => int.parse(m.group(1)!))
         .toList();
-    final td = TopicDetail(
+    return TopicDetail(
       id: topicId,
       title: title,
       description: desc,
@@ -610,15 +648,18 @@ class YhdmtvRepository {
       totalPages: pages.isEmpty ? page : pages.reduce((a, b) => a > b ? a : b),
       items: items,
     );
-    _topicCache[key] = _CacheEntry(td, now);
-    return td;
   }
 
-  // 11. 资讯列表与详情
+  // 11. 资讯列表与详情（后台 Isolate 解析）
   Future<List<NewsItem>> getNewsList({int catId = 0, int page = 1}) async {
     final res = await _http.get('/news/$catId/$page');
     if (res.statusCode != 200) throw Exception('资讯加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    return Isolate.run(() => _parseNewsListHtml(body));
+  }
+
+  static List<NewsItem> _parseNewsListHtml(String html) {
+    final doc = html_parser.parse(html);
     final map = <int, NewsItem>{};
     for (final a in doc.querySelectorAll('a[href^="/newsdetail/"]')) {
       final nid = int.tryParse(RegExp(r'/newsdetail/(\d+)').firstMatch(a.attributes['href'] ?? '')?.group(1) ?? '');
@@ -653,9 +694,16 @@ class YhdmtvRepository {
     }
     final res = await _http.get('/newsdetail/$newsId');
     if (res.statusCode != 200) throw Exception('资讯详情加载失败: HTTP ${res.statusCode}');
-    final doc = html_parser.parse(res.body);
+    final body = res.body;
+    final nd = await Isolate.run(() => _parseNewsDetailHtml(body, newsId));
+    _newsCache[newsId] = _CacheEntry(nd, now);
+    return nd;
+  }
+
+  static NewsDetail _parseNewsDetailHtml(String html, int newsId) {
+    final doc = html_parser.parse(html);
     final title = doc.querySelector('h1')?.text.trim() ?? '';
-    final pub = RegExp(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})').firstMatch(res.body)?.group(1) ?? '';
+    final pub = RegExp(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})').firstMatch(html)?.group(1) ?? '';
     final art = doc.querySelector('.mo-word-info') ?? doc.body;
     final paragraphs = (art?.querySelectorAll('p, h2, h3') ?? [])
         .map((e) => e.text.trim())
@@ -679,8 +727,6 @@ class YhdmtvRepository {
         coverFallback: coverFallback(cover),
       ));
     }
-    final nd = NewsDetail(id: newsId, title: title, publishedAt: pub, paragraphs: paragraphs, mentionedVods: mentioned);
-    _newsCache[newsId] = _CacheEntry(nd, now);
-    return nd;
+    return NewsDetail(id: newsId, title: title, publishedAt: pub, paragraphs: paragraphs, mentionedVods: mentioned);
   }
 }
