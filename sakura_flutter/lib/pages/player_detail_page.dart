@@ -276,6 +276,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
           _pendingResumeShowBanner = false;
           final clamped = (resume < dur - const Duration(seconds: 2)) ? resume : Duration.zero;
           if (clamped > Duration.zero) {
+            LocalHlsProxy.instance.hintSeekPosition(clamped);
             _player.seek(clamped);
             if (showBanner) {
               _showResumeBanner(clamped);
@@ -636,7 +637,10 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     String playUrl = src.url;
     if (useProxy) {
       try {
-        playUrl = await LocalHlsProxy.instance.wrapUrl(src.url);
+        playUrl = await LocalHlsProxy.instance.wrapUrl(
+          src.url,
+          startPosition: _pendingResumePos,
+        );
       } catch (_) {
         _currentSourceUsingProxy = false;
         playUrl = src.url;
@@ -759,6 +763,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
           onRestartFromBeginning: () {
             _resumeBannerTimer?.cancel();
             setState(() => _resumeBannerText = null);
+            LocalHlsProxy.instance.hintSeekPosition(Duration.zero);
             _player.seek(Duration.zero);
             _persistWatchProgress(immediate: true);
           },

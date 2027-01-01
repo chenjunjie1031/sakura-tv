@@ -686,10 +686,11 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
     _resetAutoHide();
   }
 
-  /// 统一提交跳转并开启旧时间戳回弹屏蔽保护窗口
+  /// 统一提交跳转并开启旧时间戳回弹屏蔽保护窗口，同时通知本地代理提前预热目标时间点分片
   void _commitSeek(Duration target) {
     _seekGuard.markSeek(target);
     _progressNotifier.value = _progressNotifier.value.copyWith(position: target);
+    LocalHlsProxy.instance.hintSeekPosition(target);
     widget.player.seek(target);
   }
 
@@ -745,6 +746,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
       final target = _doubleTapPendingTarget;
       if (target != null) {
         _seekGuard.markSeek(target);
+        LocalHlsProxy.instance.hintSeekPosition(target);
         widget.player.seek(target);
       }
     });
@@ -1561,6 +1563,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
                                             final latest = _progressNotifier.value;
                                             if (!latest.isScrubbing) return;
                                             _seekGuard.markSeek(latest.scrubPos);
+                                            LocalHlsProxy.instance.hintSeekPosition(latest.scrubPos);
                                             widget.player.seek(latest.scrubPos);
                                             _progressNotifier.value = latest.copyWith(
                                               position: latest.scrubPos,

@@ -13,6 +13,28 @@ class _CachedPayload {
   _CachedPayload(this.bytes, this.contentType, this.atMs);
 }
 
+class _PlaylistSegmentEntry {
+  final String url;
+  final double startSec;
+  final double endSec;
+  const _PlaylistSegmentEntry({
+    required this.url,
+    required this.startSec,
+    required this.endSec,
+  });
+}
+
+class _ParsedByteRange {
+  final int start;
+  final int end; // inclusive
+  final bool isFullFromZero;
+  const _ParsedByteRange({
+    required this.start,
+    required this.end,
+    required this.isFullFromZero,
+  });
+}
+
 /// 端侧三端通用高性能环回 HLS 流媒体代理服务器（127.0.0.1 随机端口）：
 /// 1. 持久 Keep-Alive 连接池 + Dart 原生 TLS/BoringSSL，避免每个切片重复握手并规避 mbedTLS -0x6600；
 /// 2. 自动去除 Referer，兼容第三方 CDN；
@@ -42,6 +64,12 @@ class LocalHlsProxy {
   final Set<String> _metaPrefetchInFlight = {};
   static const int _maxMetaEntries = 48;
   static const int _metaTtlMs = 5 * 60 * 1000;
+
+  // m3u8 分片时间线索引（支持断点续看 / 拖进度条 / 二次命中 _metaCache 时直接定位第 K 片秒预热）
+  final LinkedHashMap<String, List<_PlaylistSegmentEntry>> _playlistTimelineCache = LinkedHashMap();
+  List<_PlaylistSegmentEntry> _activeTimeline = const [];
+  double? _pendingStartSec;
+  String? _pendingResumeAnchorUrl;
 
   // 有序分片链（当前分片 URL -> 下一个分片 URL）用于精准并发前瞻预取
   final Map<String, String> _nextSegmentMap = {};
@@ -150,20 +178,43 @@ class LocalHlsProxy {
     return _port;
   }
 
-  Future<String> wrapUrl(String remoteUrl) async {
+  Future<String> wrapUrl(String remoteUrl, {Duration? startPosition}) async {
+    if (startPosition != null && startPosition.inMilliseconds > 1000) {
+      _pendingStartSec = startPosition.inMilliseconds / 1000.0;
+    } else {
+      _pendingStartSec = null;
+      _pendingResumeAnchorUrl = null;
+    }
     final p = await ensureStarted();
     final encoded = Uri.encodeQueryComponent(remoteUrl);
     return 'http://127.0.0.1:$p/p?u=$encoded';
   }
 
+  /// 断点续看或手动 Seek 时立刻通知代理目标时间点，0ms 抢占并发槽位预取目标分片窗口
+  void hintSeekPosition(Duration position) {
+    final sec = position.inMilliseconds / 1000.0;
+    if (sec < 0) return;
+    _pendingStartSec = sec > 1.0 ? sec : null;
+    _pendingResumeAnchorUrl = null;
+    final anchor = _segmentUrlForTime(_activeTimeline, sec);
+    if (anchor != null) {
+      _lastServedSegmentUrl = anchor;
+      _schedulePrefetchNext(anchor, includeAnchor: true, allowPreemptDisjoint: true);
+    }
+  }
+
   /// 切集或离开播放页时释放预取切片内存并中止过期预取任务
   void clearPrefetch() {
     _prefetchEpoch++;
+    _activePrefetches = 0;
     _prefetchQueue.clear();
     _prefetchCache.clear();
     _prefetchInFlight.clear();
     _prefetchTotalBytes = 0;
     _lastServedSegmentUrl = null;
+    _pendingStartSec = null;
+    _pendingResumeAnchorUrl = null;
+    _activeTimeline = const [];
     if (_nextSegmentMap.length > 2000) {
       _nextSegmentMap.clear();
     }
@@ -174,6 +225,7 @@ class LocalHlsProxy {
     clearPrefetch();
     _metaCache.clear();
     _metaPrefetchInFlight.clear();
+    _playlistTimelineCache.clear();
     _nextSegmentMap.clear();
   }
 
@@ -206,7 +258,58 @@ class LocalHlsProxy {
     }
   }
 
-  void _schedulePrefetchNext(String anchorUrl, {bool includeAnchor = false}) {
+  String? _segmentUrlForTime(List<_PlaylistSegmentEntry> timeline, double sec) {
+    if (timeline.isEmpty) return null;
+    if (sec <= 0) return timeline.first.url;
+    for (final entry in timeline) {
+      if (sec < entry.endSec) {
+        return entry.url;
+      }
+    }
+    return timeline.last.url;
+  }
+
+  void _activateTimelineAndPreheat(List<_PlaylistSegmentEntry> timeline) {
+    if (timeline.isEmpty) return;
+    _activeTimeline = timeline;
+    if (_nextSegmentMap.length > 1500) {
+      _nextSegmentMap.clear();
+    }
+    for (var i = 0; i < timeline.length - 1; i++) {
+      _nextSegmentMap[timeline[i].url] = timeline[i + 1].url;
+    }
+    final startSec = _pendingStartSec;
+    if (startSec != null && startSec > 1.0) {
+      final resumeAnchor = _segmentUrlForTime(timeline, startSec) ?? timeline.first.url;
+      _pendingResumeAnchorUrl = resumeAnchor != timeline.first.url ? resumeAnchor : null;
+      _lastServedSegmentUrl = resumeAnchor;
+      _schedulePrefetchNext(resumeAnchor, includeAnchor: true, allowPreemptDisjoint: true);
+    } else {
+      _pendingResumeAnchorUrl = null;
+      _lastServedSegmentUrl = timeline.first.url;
+      _schedulePrefetchNext(timeline.first.url, includeAnchor: true);
+    }
+  }
+
+  bool _isInitialProbeBeforeResume(String targetUrl) {
+    final resumeAnchor = _pendingResumeAnchorUrl;
+    if (resumeAnchor == null) return false;
+    if (targetUrl == resumeAnchor) {
+      _pendingResumeAnchorUrl = null;
+      return false;
+    }
+    if (_activeTimeline.isNotEmpty && targetUrl == _activeTimeline.first.url) {
+      return true;
+    }
+    _pendingResumeAnchorUrl = null;
+    return false;
+  }
+
+  void _schedulePrefetchNext(
+    String anchorUrl, {
+    bool includeAnchor = false,
+    bool allowPreemptDisjoint = true,
+  }) {
     final targets = <String>[];
     if (includeAnchor && anchorUrl.isNotEmpty) {
       targets.add(anchorUrl);
@@ -221,9 +324,27 @@ class LocalHlsProxy {
     }
     if (targets.isEmpty) return;
 
-    // 剔除队列里不再属于当前播放前瞻窗口的旧分片（Seek 大幅跳转后立刻切换带宽给新位置）
     final windowSet = targets.toSet();
-    _prefetchQueue.removeWhere((u) => !windowSet.contains(u));
+
+    // 检测到断点续看 / 大幅 Seek 跳跃（所有在途预取均不在新窗口内，且锚点也不在途）：
+    // 立刻切换 epoch 中止旧位置下载并归零并发计数，让新位置窗口 0ms 抢占全部并发连接
+    if (allowPreemptDisjoint &&
+        _prefetchInFlight.isNotEmpty &&
+        !_prefetchInFlight.containsKey(anchorUrl) &&
+        _prefetchInFlight.keys.every((u) => !windowSet.contains(u))) {
+      _prefetchEpoch++;
+      _activePrefetches = 0;
+      _prefetchInFlight.clear();
+      _prefetchQueue.clear();
+      _prefetchCache.removeWhere((k, v) {
+        if (windowSet.contains(k) || k == anchorUrl) return false;
+        _prefetchTotalBytes = (_prefetchTotalBytes - v.bytes.length).clamp(0, 1 << 30);
+        return true;
+      });
+    } else {
+      // 常规滚动推进：仅剔除队列里不再属于新窗口的旧待发项
+      _prefetchQueue.removeWhere((u) => !windowSet.contains(u));
+    }
 
     // 按距离从近到远重排待发队列，确保紧邻下一片永远最先抢占空闲连接
     final orderedPending = <String>[];
@@ -258,6 +379,7 @@ class LocalHlsProxy {
 
     unawaited(
       future.whenComplete(() {
+        if (epoch != _prefetchEpoch) return;
         if (identical(_prefetchInFlight[nextUrl], future)) {
           _prefetchInFlight.remove(nextUrl);
         }
@@ -358,12 +480,68 @@ class LocalHlsProxy {
     }());
   }
 
-  void _writeSegmentPayload(HttpRequest req, _CachedPayload payload) {
+  _ParsedByteRange? _parseByteRange(String? rangeHeader, int totalLength) {
+    if (rangeHeader == null || rangeHeader.trim().isEmpty || totalLength <= 0) {
+      return null;
+    }
+    final m = RegExp(r'^bytes=(\d*)-(\d*)$', caseSensitive: false).firstMatch(rangeHeader.trim());
+    if (m == null) return null;
+    final startStr = m.group(1) ?? '';
+    final endStr = m.group(2) ?? '';
+    if (startStr.isEmpty && endStr.isEmpty) return null;
+
+    int start;
+    int end;
+    if (startStr.isEmpty) {
+      final suffixLen = int.tryParse(endStr) ?? 0;
+      if (suffixLen <= 0) return null;
+      start = (totalLength - suffixLen).clamp(0, totalLength - 1);
+      end = totalLength - 1;
+    } else {
+      start = int.tryParse(startStr) ?? -1;
+      if (start < 0 || start >= totalLength) return null;
+      if (endStr.isEmpty) {
+        end = totalLength - 1;
+      } else {
+        end = (int.tryParse(endStr) ?? (totalLength - 1)).clamp(start, totalLength - 1);
+      }
+    }
+    return _ParsedByteRange(
+      start: start,
+      end: end,
+      isFullFromZero: start == 0 && end == totalLength - 1,
+    );
+  }
+
+  bool _isFullRangeHeader(String? rangeHeader) {
+    if (rangeHeader == null || rangeHeader.trim().isEmpty) return true;
+    return rangeHeader.trim().toLowerCase() == 'bytes=0-';
+  }
+
+  void _writeSegmentPayload(HttpRequest req, _CachedPayload payload, {String? rangeHeader}) {
     req.response.persistentConnection = true;
-    req.response.statusCode = HttpStatus.ok;
     req.response.headers.set(HttpHeaders.contentTypeHeader, payload.contentType);
-    req.response.headers.contentLength = payload.bytes.length;
     req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+
+    if (rangeHeader != null && rangeHeader.trim().isNotEmpty) {
+      final parsed = _parseByteRange(rangeHeader, payload.bytes.length);
+      if (parsed != null) {
+        final slice = (parsed.start == 0 && parsed.end == payload.bytes.length - 1)
+            ? payload.bytes
+            : Uint8List.sublistView(payload.bytes, parsed.start, parsed.end + 1);
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes ${parsed.start}-${parsed.end}/${payload.bytes.length}',
+        );
+        req.response.headers.contentLength = slice.length;
+        req.response.add(slice);
+        return;
+      }
+    }
+
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.contentLength = payload.bytes.length;
     req.response.add(payload.bytes);
   }
 
@@ -378,27 +556,33 @@ class LocalHlsProxy {
 
       final method = req.method.toUpperCase();
       final range = req.headers.value(HttpHeaders.rangeHeader);
-      final isGetNoRange = method == 'GET' && (range == null || range.isEmpty);
+      final isGet = method == 'GET';
+      final isFullGet = isGet && _isFullRangeHeader(range);
 
-      // 1) 命中 m3u8 / key 元数据缓存：0ms 直接响应
-      if (isGetNoRange) {
+      // 1) 命中 m3u8 / key 元数据缓存：0ms 直接响应（若为 m3u8 则同步按最新断点激活时间线与预取）
+      if (isFullGet) {
         final metaHit = _getMeta(target);
         if (metaHit != null) {
-          req.response.statusCode = HttpStatus.ok;
-          req.response.headers.set(HttpHeaders.contentTypeHeader, metaHit.contentType);
-          req.response.headers.contentLength = metaHit.bytes.length;
-          req.response.add(metaHit.bytes);
+          final cachedTimeline = _playlistTimelineCache[target];
+          if (cachedTimeline != null && cachedTimeline.isNotEmpty) {
+            _activateTimelineAndPreheat(cachedTimeline);
+          }
+          _writeSegmentPayload(req, metaHit, rangeHeader: range);
           await req.response.close();
           return;
         }
+      }
 
-        // 2) 命中已完成的预取缓存：0ms 内存秒吐，同时立即推进前瞻窗口
-        final segHit = _prefetchCache.remove(target);
+      // 2) 命中已完成的预取缓存（兼容 FFmpeg Seek 后发出的 Range: bytes=0- 或局部字节探测 Range）
+      if (isGet) {
+        final segHit = isFullGet ? _prefetchCache.remove(target) : _prefetchCache[target];
         if (segHit != null) {
-          _prefetchTotalBytes = (_prefetchTotalBytes - segHit.bytes.length).clamp(0, 1 << 30);
+          if (isFullGet) {
+            _prefetchTotalBytes = (_prefetchTotalBytes - segHit.bytes.length).clamp(0, 1 << 30);
+          }
           _lastServedSegmentUrl = target;
           _schedulePrefetchNext(target);
-          _writeSegmentPayload(req, segHit);
+          _writeSegmentPayload(req, segHit, rangeHeader: range);
           await req.response.close();
           return;
         }
@@ -410,19 +594,22 @@ class LocalHlsProxy {
           _schedulePrefetchNext(target);
           final payload = await inflight;
           if (payload != null) {
-            final cachedCopy = _prefetchCache.remove(target);
-            if (cachedCopy != null) {
-              _prefetchTotalBytes = (_prefetchTotalBytes - cachedCopy.bytes.length).clamp(0, 1 << 30);
+            if (isFullGet) {
+              final cachedCopy = _prefetchCache.remove(target);
+              if (cachedCopy != null) {
+                _prefetchTotalBytes = (_prefetchTotalBytes - cachedCopy.bytes.length).clamp(0, 1 << 30);
+              }
             }
-            _writeSegmentPayload(req, payload);
+            _writeSegmentPayload(req, payload, rangeHeader: range);
             await req.response.close();
             return;
           }
         }
       }
 
-      // 4) 未命中缓存：流式代理直连，若为已知分片则立即并发预取后续分片窗口
-      if (isGetNoRange && _nextSegmentMap.containsKey(target)) {
+      // 4) 未命中缓存：流式代理直连；无论是否携带 Range（Seek/断点续看），只要命中分片链一律推进预取！
+      //    但若断点续看前 libmpv 正在探测第 0 片解码参数，不冲掉已在并发下载中的断点窗口
+      if (isGet && _nextSegmentMap.containsKey(target) && !_isInitialProbeBeforeResume(target)) {
         _lastServedSegmentUrl = target;
         _schedulePrefetchNext(target);
       }
@@ -455,7 +642,7 @@ class LocalHlsProxy {
         );
         final rawText = utf8.decode(bb.takeBytes(), allowMalformed: true);
         final cleaned = rawText.contains('#EXT-X-DISCONTINUITY') ? _stripM3u8Ads(rawText) : rawText;
-        final rewritten = _rewritePlaylistAndIndex(cleaned, uri);
+        final rewritten = _rewritePlaylistAndIndex(cleaned, uri, playlistKey: target);
         final outBytes = Uint8List.fromList(utf8.encode(rewritten));
         const playlistCt = 'application/vnd.apple.mpegurl; charset=utf-8';
         _putMeta(target, outBytes, playlistCt);
@@ -465,7 +652,7 @@ class LocalHlsProxy {
         req.response.headers.contentLength = outBytes.length;
         req.response.add(outBytes);
         await req.response.close();
-      } else if (isKey && isGetNoRange) {
+      } else if (isKey && isFullGet) {
         final bb = await upstreamResp.fold<BytesBuilder>(
           BytesBuilder(copy: false),
           (b, chunk) => b..add(chunk),
@@ -507,15 +694,24 @@ class LocalHlsProxy {
     return 'http://127.0.0.1:$_port/p?u=$encoded';
   }
 
-  String _rewritePlaylistAndIndex(String playlist, Uri baseUri) {
+  String _rewritePlaylistAndIndex(String playlist, Uri baseUri, {required String playlistKey}) {
     final sb = StringBuffer();
-    final mediaSegments = <String>[];
+    final timeline = <_PlaylistSegmentEntry>[];
     final keyUrls = <String>{};
+    var cursorSec = 0.0;
+    var nextDurSec = 4.0;
+
     for (final raw in const LineSplitter().convert(playlist)) {
       final line = raw.trim();
       if (line.isEmpty) continue;
       if (line.startsWith('#')) {
-        if (line.contains('URI="')) {
+        if (line.startsWith('#EXTINF:')) {
+          final parsed = double.tryParse(line.substring(8).split(',').first.trim());
+          if (parsed != null && parsed > 0) {
+            nextDurSec = parsed;
+          }
+          sb.writeln(line);
+        } else if (line.contains('URI="')) {
           final isKeyLine = line.startsWith('#EXT-X-KEY');
           final replaced = line.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (m) {
             final abs = baseUri.resolve(m.group(1)!).toString();
@@ -529,7 +725,14 @@ class LocalHlsProxy {
       } else {
         final abs = baseUri.resolve(line).toString();
         if (!abs.toLowerCase().contains('.m3u8')) {
-          mediaSegments.add(abs);
+          final dur = nextDurSec > 0 ? nextDurSec : 4.0;
+          timeline.add(_PlaylistSegmentEntry(
+            url: abs,
+            startSec: cursorSec,
+            endSec: cursorSec + dur,
+          ));
+          cursorSec += dur;
+          nextDurSec = 4.0;
         }
         sb.writeln(_wrapSync(abs));
       }
@@ -540,15 +743,14 @@ class LocalHlsProxy {
       _prefetchMetaKey(k);
     }
 
-    // 建立顺序切片预取索引，并立即并发预热首片 + 后续多片窗口
-    if (mediaSegments.isNotEmpty) {
-      if (_nextSegmentMap.length > 1500) {
-        _nextSegmentMap.clear();
+    // 缓存分片时间线索引并立即按断点位置（或首片）激活并发预取窗口
+    if (timeline.isNotEmpty) {
+      _playlistTimelineCache.remove(playlistKey);
+      _playlistTimelineCache[playlistKey] = timeline;
+      while (_playlistTimelineCache.length > _maxMetaEntries) {
+        _playlistTimelineCache.remove(_playlistTimelineCache.keys.first);
       }
-      for (var i = 0; i < mediaSegments.length - 1; i++) {
-        _nextSegmentMap[mediaSegments[i]] = mediaSegments[i + 1];
-      }
-      _schedulePrefetchNext(mediaSegments.first, includeAnchor: true);
+      _activateTimelineAndPreheat(timeline);
     }
 
     return sb.toString();
