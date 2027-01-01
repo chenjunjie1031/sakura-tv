@@ -361,11 +361,15 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
 
   // 双击左右 / A·D·方向键快进快退与连击累加状态（默认 5 秒，对标 B 站 / YouTube，可持久化）
   late int _doubleTapStepSec;
+  double _lastTapDx = 0;
   double _lastDoubleTapDx = 0;
   _DoubleTapZone _doubleTapZone = _DoubleTapZone.none;
   int _doubleTapAccumSec = 0;
   Duration? _doubleTapPendingTarget;
   Timer? _doubleTapFeedbackTimer;
+  Timer? _seekCommitTimer;
+  final SeekGuardState _seekGuard = SeekGuardState();
+  bool _shadersSuspendedForHighRate = false;
 
   // 双击中间播放/暂停瞬时反馈图标
   IconData? _centerTapIcon;
@@ -409,12 +413,12 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       onEnterHold2x: () {
         if (!mounted) return;
         setState(() => _isLongPress2x = true);
-        widget.player.setRate(2.0);
+        _applyPlaybackRate(2.0);
       },
       onExitHold2x: () {
         if (!mounted) return;
         setState(() => _isLongPress2x = false);
-        widget.player.setRate(_speed);
+        _applyPlaybackRate(_speed);
       },
     );
     _progressNotifier = ValueNotifier(
@@ -448,6 +452,10 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
         if (!mounted) return;
         final cur = _progressNotifier.value;
         if (cur.isScrubbing || _dragMode == _DragMode.seek) return;
+        // 连续快进/快退防抖提交期间或刚 seek 后的保护窗口内，拦截 libmpv 旧帧时间戳防止进度条跳回原位
+        if (_seekCommitTimer?.isActive == true || _seekGuard.shouldIgnoreStreamPosition(v)) {
+          return;
+        }
         // 非拖动时 180ms 节流，降低 UI 线程重绘频率同时保持进度条顺滑
         final now = DateTime.now().millisecondsSinceEpoch;
         if (now - _lastPositionEmitMs < 180 && (v - cur.position).inMilliseconds.abs() < 900) {
@@ -492,6 +500,13 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.doubleTapStepSec != widget.doubleTapStepSec) {
       _doubleTapStepSec = widget.doubleTapStepSec;
+    }
+    if (oldWidget.currentEpisodeId != widget.currentEpisodeId) {
+      _seekCommitTimer?.cancel();
+      _seekGuard.clear();
+      _doubleTapPendingTarget = null;
+      _doubleTapZone = _DoubleTapZone.none;
+      _doubleTapAccumSec = 0;
     }
     if (oldWidget.isFullscreen != widget.isFullscreen) {
       _panel = _PanelMode.none;
@@ -545,6 +560,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     _hold2xController.dispose();
     _hideTimer?.cancel();
     _doubleTapFeedbackTimer?.cancel();
+    _seekCommitTimer?.cancel();
     _centerIconTimer?.cancel();
     _volumeHudTimer?.cancel();
     _toastTimer?.cancel();
@@ -612,13 +628,42 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     _resetAutoHide();
   }
 
-  /// 执行相对快进/快退（支持 950ms 窗口内连击精准累加，不丢操作）
+  /// 统一提交跳转并开启旧时间戳回弹屏蔽保护窗口
+  void _commitSeek(Duration target) {
+    _seekGuard.markSeek(target);
+    _progressNotifier.value = _progressNotifier.value.copyWith(position: target);
+    widget.player.seek(target);
+  }
+
+  /// 统一设置播放倍速：
+  /// 高倍速（>= 1.45x，含 1.5x / 2.0x 与长按 2.0x）自动暂避重负载 Anime4K CNN 着色器与 60 帧插帧，
+  /// 切回常速（<= 1.25x）立即毫秒级热恢复，彻底解决三端（尤其 iOS）开 Anime4K 倍速卡顿问题。
+  void _applyPlaybackRate(double rate) {
+    final nextSuspend = shouldSuspendHeavyShadersForRate(rate);
+    widget.player.setRate(rate);
+    if (nextSuspend != _shadersSuspendedForHighRate) {
+      _shadersSuspendedForHighRate = nextSuspend;
+      unawaited(
+        applyMpvEnhancements(
+          widget.player,
+          interpolationEnabled: widget.interpolationEnabled,
+          interpolationMode: widget.interpolationMode,
+          anime4kMode: widget.anime4kMode,
+          playbackRate: rate,
+        ),
+      );
+    }
+  }
+
+  /// 执行相对快进/快退（支持 950ms 窗口内连击精准累加 + 160ms 防抖合并 seek，彻底消灭并发打断与回弹）
   void _triggerRelativeSeek(int deltaSec) {
     final snap = _progressNotifier.value;
     final zone = deltaSec < 0 ? _DoubleTapZone.left : _DoubleTapZone.right;
     final sameZone = _doubleTapZone == zone && _doubleTapPendingTarget != null;
 
-    final basePos = sameZone ? _doubleTapPendingTarget! : snap.position;
+    final basePos = sameZone
+        ? _doubleTapPendingTarget!
+        : (_seekGuard.pendingTarget ?? snap.position);
     final rawTarget = basePos + Duration(seconds: deltaSec);
     final maxDur = snap.duration;
     Duration clamped;
@@ -631,8 +676,19 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     }
 
     _doubleTapPendingTarget = clamped;
-    widget.player.seek(clamped);
+    _seekGuard.markSeek(clamped);
     _progressNotifier.value = snap.copyWith(position: clamped);
+
+    // 160ms 防抖合并多次连击为单次精准 seek，避免连点时 libmpv 队列互相打断取消回退
+    _seekCommitTimer?.cancel();
+    _seekCommitTimer = Timer(const Duration(milliseconds: 160), () {
+      if (!mounted) return;
+      final target = _doubleTapPendingTarget;
+      if (target != null) {
+        _seekGuard.markSeek(target);
+        widget.player.seek(target);
+      }
+    });
 
     final nextAccum = sameZone ? (_doubleTapAccumSec + deltaSec.abs()) : deltaSec.abs();
     setState(() {
@@ -706,7 +762,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     final nextIdx = (idx + direction).clamp(0, _speedOptions.length - 1);
     final nextSpeed = _speedOptions[nextIdx];
     setState(() => _speed = nextSpeed);
-    widget.player.setRate(nextSpeed);
+    _applyPlaybackRate(nextSpeed);
     _showToast('播放倍速 ${nextSpeed}x');
   }
 
@@ -815,8 +871,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       final dur = _progressNotifier.value.duration;
       if (dur.inMilliseconds > 0) {
         final target = Duration(milliseconds: (dur.inMilliseconds * (digitIndex / 10.0)).round());
-        widget.player.seek(target);
-        _progressNotifier.value = _progressNotifier.value.copyWith(position: target);
+        _commitSeek(target);
         _showToast('跳转至 ${digitIndex * 10}% (${_formatDur(target)})');
         return true;
       }
@@ -923,17 +978,35 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       ),
                     ),
 
-                    // 2. 全套三区双击 + B 站手势层
+                    // 2. 全套三区双击 + B 站手势层（支持双击激活后同侧单击连击累加）
                     GestureDetector(
                       behavior: HitTestBehavior.translucent,
+                      onTapUp: (details) {
+                        _lastTapDx = details.localPosition.dx;
+                      },
                       onTap: () {
                         if (isDesktopPlatform) _focusNode.requestFocus();
                         if (_panel != _PanelMode.none) {
                           setState(() => _panel = _PanelMode.none);
-                        } else {
-                          setState(() => _controlsVisible = !_controlsVisible);
-                          if (_controlsVisible) _resetAutoHide();
+                          return;
                         }
+                        // 双击快进/快退激活窗口内，在同侧继续单击直接累加秒数（对标 YouTube / B 站连击体验）
+                        if (!_isLocked && _doubleTapZone != _DoubleTapZone.none) {
+                          final leftBound = w * 0.35;
+                          final rightBound = w * 0.65;
+                          if (_doubleTapZone == _DoubleTapZone.left && _lastTapDx < leftBound) {
+                            if (!isDesktopPlatform) HapticFeedback.selectionClick();
+                            _triggerRelativeSeek(-_doubleTapStepSec);
+                            return;
+                          }
+                          if (_doubleTapZone == _DoubleTapZone.right && _lastTapDx > rightBound) {
+                            if (!isDesktopPlatform) HapticFeedback.selectionClick();
+                            _triggerRelativeSeek(_doubleTapStepSec);
+                            return;
+                          }
+                        }
+                        setState(() => _controlsVisible = !_controlsVisible);
+                        if (_controlsVisible) _resetAutoHide();
                       },
                       onDoubleTapDown: (details) {
                         _lastDoubleTapDx = details.localPosition.dx;
@@ -970,17 +1043,17 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                         if (isDesktopPlatform || _isLocked || !_isPlaying) return;
                         HapticFeedback.lightImpact();
                         setState(() => _isLongPress2x = true);
-                        widget.player.setRate(2.0);
+                        _applyPlaybackRate(2.0);
                       },
                       onLongPressEnd: (_) {
                         if (!_isLongPress2x) return;
                         setState(() => _isLongPress2x = false);
-                        widget.player.setRate(_speed);
+                        _applyPlaybackRate(_speed);
                       },
                       onLongPressCancel: () {
                         if (!_isLongPress2x) return;
                         setState(() => _isLongPress2x = false);
-                        widget.player.setRate(_speed);
+                        _applyPlaybackRate(_speed);
                       },
                       onPanStart: (d) {
                         if (_isLocked || _panel != _PanelMode.none || isDesktopPlatform) return;
@@ -1050,8 +1123,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                       onPanEnd: (_) {
                         _panIgnoredEdge = false;
                         if (_dragMode == _DragMode.seek) {
-                          widget.player.seek(_dragSeekTarget);
-                          _progressNotifier.value = _progressNotifier.value.copyWith(position: _dragSeekTarget);
+                          _commitSeek(_dragSeekTarget);
                         }
                         if (_dragMode != _DragMode.none) {
                           setState(() => _dragMode = _DragMode.none);
@@ -1417,6 +1489,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                           },
                                           onScrubEnd: () {
                                             final latest = _progressNotifier.value;
+                                            _seekGuard.markSeek(latest.scrubPos);
                                             widget.player.seek(latest.scrubPos);
                                             _progressNotifier.value = latest.copyWith(
                                               position: latest.scrubPos,
@@ -1824,7 +1897,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                   child: GestureDetector(
                     onTap: () {
                       setState(() => _speed = sp);
-                      widget.player.setRate(sp);
+                      _applyPlaybackRate(sp);
                       onClose();
                     },
                     child: Container(
@@ -1945,7 +2018,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 10),
                     child: Text(
-                      '所有画质与交互配置修改后均自动持久化保存，作为后续播放的默认设置。',
+                      '所有画质与交互配置修改后均自动保存为默认设置；1.5x/2.0x 高倍速时自动暂避重负载超分与插帧，切回常速自动恢复。',
                       style: TextStyle(color: SakuraColors.textSecondary, fontSize: 11),
                     ),
                   ),
@@ -2502,6 +2575,7 @@ Future<void> applyMpvEnhancements(
   required bool interpolationEnabled,
   required InterpolationMode interpolationMode,
   required Anime4kMode anime4kMode,
+  double playbackRate = 1.0,
 }) async {
   final platform = player.platform;
   if (platform is! NativePlayer) return;
@@ -2511,6 +2585,12 @@ Future<void> applyMpvEnhancements(
       await platform.setProperty(k, v);
     } catch (_) {}
   }
+
+  // 高倍速（>= 1.45x）时帧率翻倍，自动暂避 Anime4K CNN 着色器与 60 帧插帧并允许解码级丢帧，
+  // 保障三端（尤其 iOS OpenGL ES 与移动 GPU）2.0x 真正丝滑不掉速，切回常速自动无缝恢复。
+  final suspendHeavy = shouldSuspendHeavyShadersForRate(playbackRate);
+  final effectiveAnime4k = suspendHeavy ? Anime4kMode.off : anime4kMode;
+  final effectiveInterp = !suspendHeavy && interpolationEnabled;
 
   // 1) iOS 独立纯净安全管线（不破坏 NativeVideoController 的 VideoToolbox / EAGLContext）
   if (Platform.isIOS) {
@@ -2522,16 +2602,19 @@ Future<void> applyMpvEnhancements(
     await safeSet('demuxer-readahead-secs', '25');
     await safeSet('network-timeout', '15');
     await safeSet('hls-bitrate', 'max');
-    await safeSet('hr-seek', 'no');
-    await safeSet('framedrop', 'vo');
+    // 启用精确帧 Seek + 跳过非目标中间帧，彻底修复 TS 分片关键帧间隔 > 5s 时双击快进弹回原位问题
+    await safeSet('hr-seek', 'yes');
+    await safeSet('hr-seek-framedrop', 'yes');
+    await safeSet('framedrop', suspendHeavy ? 'decoder+vo' : 'vo');
     await safeSet('video-sync', 'audio');
     await safeSet('video-timing-offset', '0');
     await safeSet('interpolation', 'no');
     await safeSet('vf', '');
-    if (anime4kMode == Anime4kMode.off) {
+    if (effectiveAnime4k == Anime4kMode.off) {
       await safeSet('glsl-shaders', '');
     } else {
-      final chain = await Anime4kShaders.buildShaderChain(anime4kMode);
+      await safeSet('fbo-format', 'rgba16hf');
+      final chain = await Anime4kShaders.buildShaderChain(effectiveAnime4k);
       await safeSet('glsl-shaders', chain);
     }
     return;
@@ -2539,9 +2622,9 @@ Future<void> applyMpvEnhancements(
 
   // 2) Windows / Android / 桌面端管线
   final isOffscreenVo = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
-  final needsCopyHwdec = anime4kMode != Anime4kMode.off;
 
-  await safeSet('hwdec', needsCopyHwdec ? 'auto-copy-safe' : 'auto-safe');
+  // GLSL 着色器运行在 GPU 管线，无需 auto-copy-safe 强制回拷 CPU 内存，大幅降低 Anime4K 性能开销与发热
+  await safeSet('hwdec', 'auto-safe');
   await safeSet('tls-verify', 'no');
   await safeSet('cache', 'yes');
   await safeSet('cache-pause-initial', 'no');
@@ -2550,8 +2633,10 @@ Future<void> applyMpvEnhancements(
   await safeSet('demuxer-readahead-secs', '30');
   await safeSet('network-timeout', '15');
   await safeSet('hls-bitrate', 'max');
-  await safeSet('hr-seek', 'no');
-  await safeSet('framedrop', 'vo');
+  // 启用精确帧 Seek + 丢弃过渡中间帧，修复三端双击/键盘快进 5 秒反而跳回分片起点的问题
+  await safeSet('hr-seek', 'yes');
+  await safeSet('hr-seek-framedrop', 'yes');
+  await safeSet('framedrop', suspendHeavy ? 'decoder+vo' : 'vo');
   await safeSet('vd-lavc-fast', 'yes');
   await safeSet('vd-lavc-threads', '0');
 
@@ -2565,7 +2650,7 @@ Future<void> applyMpvEnhancements(
     await safeSet('vf', '');
   } else {
     await safeSet('vf', '');
-    if (interpolationEnabled) {
+    if (effectiveInterp) {
       await safeSet('video-sync', 'display-vdrop');
       await safeSet('interpolation', 'yes');
       await safeSet('tscale', interpolationMode.tscale);
@@ -2575,6 +2660,13 @@ Future<void> applyMpvEnhancements(
     }
   }
 
-  final chain = await Anime4kShaders.buildShaderChain(anime4kMode);
-  await safeSet('glsl-shaders', chain);
+  if (effectiveAnime4k == Anime4kMode.off) {
+    await safeSet('glsl-shaders', '');
+  } else {
+    if (Platform.isAndroid) {
+      await safeSet('fbo-format', 'rgba16hf');
+    }
+    final chain = await Anime4kShaders.buildShaderChain(effectiveAnime4k);
+    await safeSet('glsl-shaders', chain);
+  }
 }

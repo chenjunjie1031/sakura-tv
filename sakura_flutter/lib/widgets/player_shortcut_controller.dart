@@ -98,3 +98,53 @@ class VolumeMemoryState {
     return volume;
   }
 }
+
+/// 高倍速（>= 1.45x，含 1.5x / 2.0x 与长按 2.0x）判定：
+/// 开启高倍速时帧率翻倍，CNN 着色器（Anime4K）与 60 帧插帧极易超出 GPU 帧预算导致严重卡顿，
+/// 需临时卸载重负载着色器并切回常速时毫秒级热恢复。
+bool shouldSuspendHeavyShadersForRate(double rate) => rate >= 1.45;
+
+/// 跨端 Seek 回弹保护状态机：
+/// 解决刚发起 seek() 后，libmpv 异步仍在吐出跳转前的旧帧时间戳，导致进度条和续播基准被拉回原位。
+class SeekGuardState {
+  Duration? _pendingTarget;
+  int _guardUntilMs = 0;
+
+  Duration? get pendingTarget => _pendingTarget;
+
+  void markSeek(
+    Duration target, {
+    int? nowMs,
+    int guardWindowMs = 1200,
+  }) {
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _pendingTarget = target;
+    _guardUntilMs = now + guardWindowMs;
+  }
+
+  /// 返回 true 表示该 stream 位置属于跳转前残留的旧时间戳，应丢弃不覆盖 UI；
+  /// 若已落位至目标附近（<= 1.5s）或保护窗口已过期，自动解除保护并放行。
+  bool shouldIgnoreStreamPosition(
+    Duration streamPos, {
+    int? nowMs,
+    int arrivalToleranceMs = 1500,
+  }) {
+    final target = _pendingTarget;
+    if (target == null) return false;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (now >= _guardUntilMs) {
+      _pendingTarget = null;
+      return false;
+    }
+    if ((streamPos.inMilliseconds - target.inMilliseconds).abs() <= arrivalToleranceMs) {
+      _pendingTarget = null;
+      return false;
+    }
+    return true;
+  }
+
+  void clear() {
+    _pendingTarget = null;
+    _guardUntilMs = 0;
+  }
+}

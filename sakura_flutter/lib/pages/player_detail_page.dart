@@ -209,6 +209,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
       interpolationEnabled: _interpolationEnabled,
       interpolationMode: _interpolationMode,
       anime4kMode: _anime4kMode,
+      playbackRate: _player.state.rate,
     );
 
     final platform = _player.platform;
@@ -308,6 +309,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
             interpolationEnabled: false,
             interpolationMode: _interpolationMode,
             anime4kMode: Anime4kMode.off,
+            playbackRate: _player.state.rate,
           );
         }
         if (!_currentFileReady) {
@@ -746,6 +748,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
               interpolationEnabled: enabled,
               interpolationMode: mode,
               anime4kMode: _anime4kMode,
+              playbackRate: _player.state.rate,
             );
           },
           onChangeAnime4k: (mode) {
@@ -756,6 +759,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
               interpolationEnabled: _interpolationEnabled,
               interpolationMode: _interpolationMode,
               anime4kMode: mode,
+              playbackRate: _player.state.rate,
             );
           },
           onChangeDoubleTapStep: (sec) {

@@ -96,4 +96,31 @@ void main() {
     // Unmuting after dragging to 0 restores last non-zero volume (100.0)
     expect(vol.toggleMute(), 100.0);
   });
+
+  test('shouldSuspendHeavyShadersForRate suspends at 1.5x/2.0x and restores at <=1.25x', () {
+    expect(shouldSuspendHeavyShadersForRate(0.5), isFalse);
+    expect(shouldSuspendHeavyShadersForRate(1.0), isFalse);
+    expect(shouldSuspendHeavyShadersForRate(1.25), isFalse);
+    expect(shouldSuspendHeavyShadersForRate(1.5), isTrue);
+    expect(shouldSuspendHeavyShadersForRate(2.0), isTrue);
+  });
+
+  test('SeekGuardState blocks stale pre-seek positions and releases on arrival or timeout', () {
+    final guard = SeekGuardState();
+    guard.markSeek(const Duration(seconds: 75), nowMs: 1000, guardWindowMs: 1200);
+
+    // 刚 seek 后 mpv 仍在吐出旧位置 60s -> 必须拦截不回弹
+    expect(guard.shouldIgnoreStreamPosition(const Duration(seconds: 60), nowMs: 1100), isTrue);
+    expect(guard.shouldIgnoreStreamPosition(const Duration(seconds: 61), nowMs: 1500), isTrue);
+    expect(guard.pendingTarget, const Duration(seconds: 75));
+
+    // mpv 到达目标附近 74.5s -> 立即放行并解除锁定
+    expect(guard.shouldIgnoreStreamPosition(const Duration(milliseconds: 74500), nowMs: 1600), isFalse);
+    expect(guard.pendingTarget, isNull);
+
+    // 超时后也自动放行，不会永久锁死
+    guard.markSeek(const Duration(seconds: 90), nowMs: 2000, guardWindowMs: 1000);
+    expect(guard.shouldIgnoreStreamPosition(const Duration(seconds: 60), nowMs: 3100), isFalse);
+    expect(guard.pendingTarget, isNull);
+  });
 }
