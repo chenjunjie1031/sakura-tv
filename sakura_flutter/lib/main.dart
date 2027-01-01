@@ -11,6 +11,7 @@ import 'services/desktop_window_bridge.dart';
 import 'services/local_hls_proxy.dart';
 import 'services/mobile_device_bridge.dart';
 import 'services/user_library_store.dart';
+import 'services/yhdmtv_repository.dart';
 import 'state/app_state.dart';
 import 'widgets/sakura_widgets.dart';
 
@@ -60,7 +61,7 @@ Future<void> main() async {
   if (Platform.isWindows) {
     DesktopWindowBridge.instance.ensureInitialized();
     DesktopWindowBridge.instance.addOnExitRequestedListener(() {
-      UserLibraryStore.instance.flush();
+      UserLibraryStore.instance.flushSync();
     });
     try {
       await windowManager.ensureInitialized();
@@ -113,6 +114,7 @@ class _SakuraTvAppState extends State<SakuraTvApp> with WidgetsBindingObserver {
     super.didHaveMemoryPressure();
     PaintingBinding.instance.imageCache.clear();
     LocalHlsProxy.instance.handleMemoryPressure();
+    YhdmtvRepository.instance.clearMemoryCaches();
   }
 
   @override

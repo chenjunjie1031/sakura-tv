@@ -5,6 +5,27 @@
 #include "flutter_window.h"
 #include "utils.h"
 
+namespace {
+struct FindSakuraWindowCtx {
+  HWND found = nullptr;
+};
+
+BOOL CALLBACK EnumSakuraWindowProc(HWND hwnd, LPARAM lparam) {
+  wchar_t cls[64] = {};
+  if (::GetClassNameW(hwnd, cls, 64) > 0 &&
+      ::wcscmp(cls, L"FLUTTER_RUNNER_WIN32_WINDOW") == 0) {
+    wchar_t title[256] = {};
+    if (::GetWindowTextW(hwnd, title, 256) > 0 &&
+        ::wcsstr(title, L"\u6a31\u82b1TV") != nullptr) {
+      auto* ctx = reinterpret_cast<FindSakuraWindowCtx*>(lparam);
+      ctx->found = hwnd;
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+}  // namespace
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   // Single-instance check: wake existing tray window if already running.
@@ -12,7 +33,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       ::CreateMutexW(nullptr, TRUE, L"SakuraTV_SingleInstance_Mutex_v1");
   if (single_instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", nullptr);
+    FindSakuraWindowCtx ctx;
+    ::EnumWindows(EnumSakuraWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    HWND existing = ctx.found;
     if (existing != nullptr) {
       UINT restore_msg =
           ::RegisterWindowMessageW(L"SakuraTV_RestoreFromTray");

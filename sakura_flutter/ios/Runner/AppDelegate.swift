@@ -147,7 +147,9 @@ import UIKit
 
     let activeScenes = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
-      .filter { $0.activationState == .foregroundActive }
+      .filter {
+        $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+      }
 
     if #available(iOS 16.0, *) {
       for scene in activeScenes {

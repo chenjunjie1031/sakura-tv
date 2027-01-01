@@ -24,6 +24,7 @@ class UserLibraryStore extends ChangeNotifier {
   final Directory? _overrideDir;
   File? _dataFile;
   bool _initialized = false;
+  bool _dirty = false;
   Timer? _saveDebounce;
   Future<void> _writeChain = Future.value();
 
@@ -59,8 +60,7 @@ class UserLibraryStore extends ChangeNotifier {
   static String animeKey(int vodId, int categoryId) => '${vodId}_$categoryId';
 
   Future<void> init() async {
-    if (_initialized) return;
-    _initialized = true;
+    if (_initialized && _dataFile != null) return;
     try {
       final dir = _overrideDir ?? await getApplicationSupportDirectory();
       if (!await dir.exists()) {
@@ -68,7 +68,10 @@ class UserLibraryStore extends ChangeNotifier {
       }
       _dataFile = File('${dir.path}${Platform.pathSeparator}$_fileName');
       await _loadFromDisk();
-    } catch (_) {}
+      _initialized = true;
+    } catch (_) {
+      _initialized = false;
+    }
     notifyListeners();
   }
 
@@ -149,6 +152,7 @@ class UserLibraryStore extends ChangeNotifier {
   }
 
   void _scheduleSave({bool immediate = false}) {
+    _dirty = true;
     _saveDebounce?.cancel();
     if (immediate) {
       _enqueueDiskWrite();
@@ -157,16 +161,21 @@ class UserLibraryStore extends ChangeNotifier {
     _saveDebounce = Timer(const Duration(milliseconds: 900), _enqueueDiskWrite);
   }
 
-  void _enqueueDiskWrite() {
-    final file = _dataFile;
-    if (file == null) return;
-    final payload = jsonEncode({
+  String _encodeSnapshot() {
+    return jsonEncode({
       'version': 2,
       'follows': _follows.map((e) => e.toJson()).toList(),
       'histories': _histories.map((e) => e.toJson()).toList(),
       'searchHistory': _searchHistory,
       'playerPrefs': _playerPrefs.toJson(),
     });
+  }
+
+  void _enqueueDiskWrite() {
+    final file = _dataFile;
+    if (file == null) return;
+    _dirty = false;
+    final payload = _encodeSnapshot();
     _writeChain = _writeChain.then((_) async {
       try {
         final tmp = File('${file.path}.tmp');
@@ -191,9 +200,41 @@ class UserLibraryStore extends ChangeNotifier {
   }
 
   Future<void> flush() async {
+    final hadPendingDebounce = _saveDebounce?.isActive == true;
     _saveDebounce?.cancel();
-    _enqueueDiskWrite();
+    if (_dirty || hadPendingDebounce) {
+      _enqueueDiskWrite();
+    }
     await _writeChain;
+  }
+
+  /// Windows 托盘退出前同步原子写盘，确保进程销毁前 100% 不丢失进度与偏好
+  void flushSync() {
+    final hadPendingDebounce = _saveDebounce?.isActive == true;
+    _saveDebounce?.cancel();
+    if (!_dirty && !hadPendingDebounce) return;
+    final file = _dataFile;
+    if (file == null) return;
+    _dirty = false;
+    final payload = _encodeSnapshot();
+    try {
+      final tmp = File('${file.path}.tmp');
+      final bak = File('${file.path}.bak');
+      tmp.writeAsStringSync(payload, flush: true);
+      if (file.existsSync()) {
+        try {
+          file.copySync(bak.path);
+        } catch (_) {}
+      }
+      try {
+        tmp.renameSync(file.path);
+      } catch (_) {
+        file.writeAsStringSync(payload, flush: true);
+        try {
+          if (tmp.existsSync()) tmp.deleteSync();
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
   // ===========================================================================

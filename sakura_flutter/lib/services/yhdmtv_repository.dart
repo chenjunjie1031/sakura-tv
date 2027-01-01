@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -24,9 +25,28 @@ class YhdmtvRepository {
   IykRuntime? _cachedIyk;
   bool _guardWarmed = false;
 
-  final Map<String, _CacheEntry<AnimeDetail>> _detailCache = {};
-  final Map<String, _CacheEntry<TopicDetail>> _topicCache = {};
-  final Map<int, _CacheEntry<NewsDetail>> _newsCache = {};
+  static const int _maxDetailCacheEntries = 48;
+  static const int _maxTopicCacheEntries = 24;
+  static const int _maxNewsCacheEntries = 24;
+
+  final LinkedHashMap<String, _CacheEntry<AnimeDetail>> _detailCache = LinkedHashMap();
+  final LinkedHashMap<String, _CacheEntry<TopicDetail>> _topicCache = LinkedHashMap();
+  final LinkedHashMap<int, _CacheEntry<NewsDetail>> _newsCache = LinkedHashMap();
+
+  void _putBounded<K, V>(LinkedHashMap<K, _CacheEntry<V>> map, K key, V value, int at, int maxEntries) {
+    map.remove(key);
+    map[key] = _CacheEntry(value, at);
+    while (map.length > maxEntries) {
+      map.remove(map.keys.first);
+    }
+  }
+
+  /// 系统内存吃紧时释放非活跃详情/专题/资讯内存缓存
+  void clearMemoryCaches() {
+    _detailCache.clear();
+    _topicCache.clear();
+    _newsCache.clear();
+  }
 
   static String absUrl(String? raw) {
     final s = (raw ?? '').trim();
@@ -258,7 +278,7 @@ class YhdmtvRepository {
     if (res.statusCode != 200) throw Exception('详情加载失败: HTTP ${res.statusCode}');
     final body = res.body;
     final result = await Isolate.run(() => _parseDetailHtml(body, vodId, categoryId));
-    _detailCache[key] = _CacheEntry(result, now);
+    _putBounded(_detailCache, key, result, now, _maxDetailCacheEntries);
     return result;
   }
 
@@ -627,7 +647,7 @@ class YhdmtvRepository {
     if (res.statusCode != 200) throw Exception('专题详情加载失败: HTTP ${res.statusCode}');
     final body = res.body;
     final td = await Isolate.run(() => _parseTopicDetailHtml(body, topicId, page));
-    _topicCache[key] = _CacheEntry(td, now);
+    _putBounded(_topicCache, key, td, now, _maxTopicCacheEntries);
     return td;
   }
 
@@ -696,7 +716,7 @@ class YhdmtvRepository {
     if (res.statusCode != 200) throw Exception('资讯详情加载失败: HTTP ${res.statusCode}');
     final body = res.body;
     final nd = await Isolate.run(() => _parseNewsDetailHtml(body, newsId));
-    _newsCache[newsId] = _CacheEntry(nd, now);
+    _putBounded(_newsCache, newsId, nd, now, _maxNewsCacheEntries);
     return nd;
   }
 

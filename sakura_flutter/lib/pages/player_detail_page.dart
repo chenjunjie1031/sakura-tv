@@ -43,6 +43,11 @@ class PlayerDetailPage extends StatefulWidget {
 }
 
 class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBindingObserver {
+  // 播放页会话代际号：防止 pushReplacement 切到相关推荐新番时，旧页延迟 dispose() 踩踏新页的防息屏/亮度/预取状态
+  static int _activeSessionId = 0;
+  late final int _sessionId = ++_activeSessionId;
+  bool get _isSessionOwner => _sessionId == _activeSessionId;
+
   final _repo = YhdmtvRepository.instance;
   final _userStore = UserLibraryStore.instance;
   final GlobalKey _playerWidgetKey = GlobalKey();
@@ -183,6 +188,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     super.didHaveMemoryPressure();
     PaintingBinding.instance.imageCache.clear();
     LocalHlsProxy.instance.handleMemoryPressure();
+    YhdmtvRepository.instance.clearMemoryCaches();
   }
 
   void _onWindowHiddenToTray() {
@@ -342,12 +348,16 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     DesktopWindowBridge.instance.removeOnHiddenToTrayListener(_onWindowHiddenToTray);
-    if (_isFullscreen && Platform.isWindows) {
-      DesktopWindowBridge.instance.setNativeFullscreen(false);
-    }
-    if (!isDesktopPlatform) {
-      MobileDeviceBridge.instance.setKeepScreenOn(false);
-      MobileDeviceBridge.instance.resetBrightness();
+    final isOwner = _isSessionOwner;
+    if (isOwner) {
+      if (_isFullscreen && Platform.isWindows) {
+        DesktopWindowBridge.instance.setNativeFullscreen(false);
+      }
+      if (!isDesktopPlatform) {
+        MobileDeviceBridge.instance.setKeepScreenOn(false);
+        MobileDeviceBridge.instance.resetBrightness();
+      }
+      LocalHlsProxy.instance.clearPrefetch();
     }
     _persistWatchProgress(immediate: true);
     unawaited(_userStore.flush());
@@ -356,7 +366,6 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     for (final s in _subs) {
       s.cancel();
     }
-    LocalHlsProxy.instance.clearPrefetch();
     _player.dispose();
     super.dispose();
   }
@@ -386,8 +395,27 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     final epId = _playState?.episodeId ?? _currentEpisodeId;
     final epName = _playState?.episodeName ?? '';
     if (epId <= 0 && epName.isEmpty) return;
-    final posMs = _player.state.position.inMilliseconds;
-    final durMs = _player.state.duration.inMilliseconds;
+
+    var posMs = _player.state.position.inMilliseconds;
+    var durMs = _player.state.duration.inMilliseconds;
+
+    // 若视频尚未就绪或尚未完成自动续播 seek，禁止用 00:00 覆盖已有的历史进度
+    if (!_currentFileReady || _pendingResumePos != null) {
+      final existing = _userStore.getHistory(widget.vodId, widget.categoryId);
+      final preservedPos = _pendingResumePos?.inMilliseconds ??
+          (existing != null && existing.episodeId == epId
+              ? existing.positionMs
+              : (_userStore.getEpisodePositionMs(widget.vodId, widget.categoryId, epId) ?? 0));
+      if (posMs <= 0 && preservedPos > 0) {
+        posMs = preservedPos;
+        if (durMs <= 0 && existing != null && existing.episodeId == epId) {
+          durMs = existing.durationMs;
+        }
+      } else if (!_currentFileReady && posMs <= 0) {
+        return;
+      }
+    }
+
     _userStore.recordWatchProgress(
       vodId: widget.vodId,
       categoryId: widget.categoryId,
@@ -775,6 +803,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
               setState(() => _isPlayerLocked = locked);
             }
           },
+          isSessionOwner: () => _isSessionOwner,
         );
       },
     );

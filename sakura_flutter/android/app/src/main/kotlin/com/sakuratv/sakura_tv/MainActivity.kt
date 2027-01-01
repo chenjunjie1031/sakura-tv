@@ -66,15 +66,7 @@ class MainActivity : FlutterActivity() {
                         if (current in 0.0f..1.0f) {
                             result.success(current.toDouble())
                         } else {
-                            val sys = try {
-                                Settings.System.getInt(
-                                    contentResolver,
-                                    Settings.System.SCREEN_BRIGHTNESS,
-                                ) / 255.0
-                            } catch (_: Throwable) {
-                                0.5
-                            }
-                            result.success(sys.coerceIn(0.01, 1.0))
+                            result.success(readSystemBrightnessNormalized())
                         }
                     }
 
@@ -138,5 +130,37 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun readSystemBrightnessNormalized(): Double {
+        return try {
+            val raw = Settings.System.getInt(
+                contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+            )
+            var maxBrightness = 255
+            val resId = resources.getIdentifier(
+                "config_screenBrightnessSettingMaximum",
+                "integer",
+                "android",
+            )
+            if (resId != 0) {
+                val sysMax = resources.getInteger(resId)
+                if (sysMax > 0) {
+                    maxBrightness = sysMax
+                }
+            }
+            if (raw > maxBrightness) {
+                maxBrightness = when {
+                    raw <= 1023 -> 1023
+                    raw <= 2047 -> 2047
+                    raw <= 4095 -> 4095
+                    else -> raw
+                }
+            }
+            (raw.toDouble() / maxBrightness.toDouble()).coerceIn(0.01, 1.0)
+        } catch (_: Throwable) {
+            0.5
+        }
     }
 }

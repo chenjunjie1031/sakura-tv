@@ -114,15 +114,17 @@ class _MyLibraryTabState extends State<MyLibraryTab> {
     }
   }
 
-  void _deleteSelected(bool isHistoryTab) {
-    if (_selectedKeys.isEmpty) return;
+  void _deleteSelected(bool isHistoryTab, Set<String> visibleKeys) {
+    final targetKeys = _selectedKeys.intersection(visibleKeys);
+    if (targetKeys.isEmpty) return;
     if (isHistoryTab) {
-      _store.removeHistoriesByKeys(Set<String>.from(_selectedKeys));
+      _store.removeHistoriesByKeys(targetKeys);
     } else {
-      _store.removeFollowsByKeys(Set<String>.from(_selectedKeys));
+      _store.removeFollowsByKeys(targetKeys);
     }
     setState(() {
-      _selectedKeys.clear();
+      _selectedKeys.removeAll(targetKeys);
+      _selectedKeys.retainAll(visibleKeys);
       _editMode = false;
     });
   }
@@ -160,6 +162,9 @@ class _MyLibraryTabState extends State<MyLibraryTab> {
     final follows = _store.queryFollows(status: widget.vm.followFilter, keyword: _keyword);
     final histories = _store.queryHistories(keyword: _keyword);
     final activeKeys = isHistoryTab ? histories.map((e) => e.key).toList() : follows.map((e) => e.key).toList();
+    final activeKeySet = activeKeys.toSet();
+    final visibleSelectedCount = _selectedKeys.intersection(activeKeySet).length;
+    final allVisibleSelected = activeKeys.isNotEmpty && visibleSelectedCount == activeKeys.length;
 
     return Column(
       children: [
@@ -239,30 +244,32 @@ class _MyLibraryTabState extends State<MyLibraryTab> {
                   child: Row(
                     children: [
                       Text(
-                        '已选择 ${_selectedKeys.length} / ${activeKeys.length} 项',
+                        '已选择 $visibleSelectedCount / ${activeKeys.length} 项',
                         style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 12, fontWeight: FontWeight.w500),
                       ),
                       const Spacer(),
                       TextButton(
-                        onPressed: () {
-                          setState(() {
-                            if (_selectedKeys.length == activeKeys.length) {
-                              _selectedKeys.clear();
-                            } else {
-                              _selectedKeys
-                                ..clear()
-                                ..addAll(activeKeys);
-                            }
-                          });
-                        },
+                        onPressed: activeKeys.isEmpty
+                            ? null
+                            : () {
+                                setState(() {
+                                  if (allVisibleSelected) {
+                                    _selectedKeys.removeAll(activeKeySet);
+                                  } else {
+                                    _selectedKeys
+                                      ..clear()
+                                      ..addAll(activeKeys);
+                                  }
+                                });
+                              },
                         child: Text(
-                          _selectedKeys.length == activeKeys.length ? '取消全选' : '全选当前',
+                          allVisibleSelected ? '取消全选' : '全选当前',
                           style: const TextStyle(color: SakuraColors.textSecondary, fontSize: 12),
                         ),
                       ),
                       const SizedBox(width: 6),
                       ElevatedButton.icon(
-                        onPressed: _selectedKeys.isEmpty ? null : () => _deleteSelected(isHistoryTab),
+                        onPressed: visibleSelectedCount == 0 ? null : () => _deleteSelected(isHistoryTab, activeKeySet),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: SakuraColors.pink,
                           disabledBackgroundColor: const Color(0x33FF5C8D),

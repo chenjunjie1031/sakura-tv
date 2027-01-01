@@ -46,6 +46,13 @@ class _HomeHeroSpotlightState extends State<HomeHeroSpotlight> {
       if (_mobilePageCtrl.hasClients) {
         _mobilePageCtrl.jumpToPage(0);
       }
+    } else if (oldWidget.isWide != widget.isWide && !widget.isWide && _items.isNotEmpty) {
+      final targetPage = _index.clamp(0, _items.length - 1);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mobilePageCtrl.hasClients) {
+          _mobilePageCtrl.jumpToPage(targetPage);
+        }
+      });
     }
   }
 

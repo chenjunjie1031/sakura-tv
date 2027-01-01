@@ -253,4 +253,29 @@ void main() {
     await reloaded.flush();
     expect(reloaded.searchHistory, isEmpty);
   });
+
+  test('flushSync persists pending debounced progress synchronously before process exit', () async {
+    final store = UserLibraryStore.forTesting(tempDir);
+    await store.init();
+
+    // 使用非 immediateFlush 触发 900ms 防抖写入，随后立刻同步落盘模拟 Windows 托盘退出
+    store.recordWatchProgress(
+      vodId: 9001,
+      categoryId: 153,
+      title: '进击的巨人',
+      episodeId: 12,
+      episodeName: '第12集',
+      positionMs: 432000,
+      durationMs: 1440000,
+      immediateFlush: false,
+    );
+    store.flushSync();
+
+    final reloaded = UserLibraryStore.forTesting(tempDir);
+    await reloaded.init();
+    final h = reloaded.getHistory(9001, 153);
+    expect(h, isNotNull);
+    expect(h!.episodeId, 12);
+    expect(h.positionMs, 432000);
+  });
 }

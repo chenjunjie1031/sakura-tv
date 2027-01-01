@@ -1601,8 +1601,13 @@ class _SearchPageState extends State<SearchPage> {
                                           if (i == vm.searchItems.length) {
                                             return Center(
                                               child: TextButton(
-                                                onPressed: () => vm.doSearch(vm.searchQuery, page: res.page + 1, append: true),
-                                                child: Text('加载更多 (${res.page}/${res.totalPages})', style: const TextStyle(color: SakuraColors.pink)),
+                                                onPressed: vm.searchLoadingMore
+                                                    ? null
+                                                    : () => vm.doSearch(vm.searchQuery, page: res.page + 1, append: true),
+                                                child: Text(
+                                                  vm.searchLoadingMore ? '正在加载...' : '加载更多 (${res.page}/${res.totalPages})',
+                                                  style: const TextStyle(color: SakuraColors.pink),
+                                                ),
                                               ),
                                             );
                                           }
@@ -1683,6 +1688,7 @@ class TopicDetailPage extends StatefulWidget {
 class _TopicDetailPageState extends State<TopicDetailPage> {
   TopicDetail? _detail;
   bool _loading = true;
+  bool _loadingMore = false;
   String? _error;
 
   @override
@@ -1694,6 +1700,7 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
   Future<void> _load() async {
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _error = null;
     });
     try {
@@ -1704,9 +1711,38 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
     }
   }
 
+  Future<void> _loadMore() async {
+    final cur = _detail;
+    if (cur == null || _loadingMore || cur.page >= cur.totalPages) return;
+    setState(() => _loadingMore = true);
+    try {
+      final next = await YhdmtvRepository.instance.getTopicDetail(widget.topicId, page: cur.page + 1);
+      if (!mounted) return;
+      final seen = <String>{for (final it in cur.items) '${it.id}_${it.categoryId}'};
+      final merged = [...cur.items];
+      for (final it in next.items) {
+        if (seen.add('${it.id}_${it.categoryId}')) merged.add(it);
+      }
+      setState(() {
+        _detail = TopicDetail(
+          id: cur.id,
+          title: cur.title.isNotEmpty ? cur.title : next.title,
+          description: cur.description.isNotEmpty ? cur.description : next.description,
+          page: next.page,
+          totalPages: next.totalPages,
+          items: merged,
+        );
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final cols = _responsiveGridCols(MediaQuery.of(context).size.width);
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
     return Scaffold(
       backgroundColor: SakuraColors.bg,
       appBar: AppBar(
@@ -1719,6 +1755,7 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
           : (_error != null || _detail == null)
               ? CenterErrorView(message: _error ?? '专题数据为空', onRetry: _load)
               : CustomScrollView(
+                  physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
                   slivers: [
                     if (_detail!.description.isNotEmpty)
                       SliverToBoxAdapter(
@@ -1728,7 +1765,7 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
                         ),
                       ),
                     SliverPadding(
-                      padding: const EdgeInsets.all(14),
+                      padding: EdgeInsets.fromLTRB(14, 14, 14, _detail!.page < _detail!.totalPages ? 8 : (18 + bottomSafe)),
                       sliver: SliverGrid(
                         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: cols,
@@ -1758,6 +1795,23 @@ class _TopicDetailPageState extends State<TopicDetailPage> {
                         ),
                       ),
                     ),
+                    if (_detail!.page < _detail!.totalPages)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(14, 8, 14, 20 + bottomSafe),
+                          child: Center(
+                            child: ElevatedButton(
+                              onPressed: _loadingMore ? null : _loadMore,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: SakuraColors.cardBg,
+                                foregroundColor: SakuraColors.pink,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                              ),
+                              child: Text(_loadingMore ? '正在加载...' : '加载下一页 (${_detail!.page} / ${_detail!.totalPages})'),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
     );
@@ -1810,7 +1864,8 @@ class _NewsDetailPageState extends State<NewsDetailPage> {
           : (_error != null || _detail == null)
               ? CenterErrorView(message: _error ?? '资讯数据为空', onRetry: _load)
               : ListView(
-                  padding: const EdgeInsets.all(16),
+                  physics: isIosPlatform ? const BouncingScrollPhysics() : const AlwaysScrollableScrollPhysics(),
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 20 + MediaQuery.paddingOf(context).bottom),
                   children: [
                     Text(_detail!.title, style: const TextStyle(color: SakuraColors.textPrimary, fontSize: 18, fontWeight: FontWeight.bold, height: 1.4)),
                     if (_detail!.publishedAt.isNotEmpty) ...[

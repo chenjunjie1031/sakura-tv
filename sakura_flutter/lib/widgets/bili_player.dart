@@ -71,6 +71,7 @@ class BiliSeekBar extends StatefulWidget {
   final bool isScrubbing;
   final ValueChanged<double> onScrubUpdate;
   final VoidCallback onScrubEnd;
+  final VoidCallback? onScrubCancel;
 
   const BiliSeekBar({
     super.key,
@@ -80,6 +81,7 @@ class BiliSeekBar extends StatefulWidget {
     required this.isScrubbing,
     required this.onScrubUpdate,
     required this.onScrubEnd,
+    this.onScrubCancel,
   });
 
   @override
@@ -126,7 +128,13 @@ class _BiliSeekBarState extends State<BiliSeekBar> {
             onHorizontalDragStart: (d) => _emit(d.localPosition.dx),
             onHorizontalDragUpdate: (d) => _emit(d.localPosition.dx),
             onHorizontalDragEnd: (_) => widget.onScrubEnd(),
-            onHorizontalDragCancel: widget.onScrubEnd,
+            onHorizontalDragCancel: () {
+              if (widget.onScrubCancel != null) {
+                widget.onScrubCancel!.call();
+              } else {
+                widget.onScrubEnd();
+              }
+            },
             child: SizedBox(
               height: isDesktopPlatform ? 26 : 34,
               width: double.infinity,
@@ -287,6 +295,7 @@ class BiliMediaKitPlayer extends StatefulWidget {
   final ValueChanged<int>? onChangeDoubleTapStep;
   final ValueChanged<bool>? onChangeAllowBackgroundAudio;
   final ValueChanged<bool>? onLockChanged;
+  final bool Function()? isSessionOwner;
 
   const BiliMediaKitPlayer({
     super.key,
@@ -326,14 +335,16 @@ class BiliMediaKitPlayer extends StatefulWidget {
     this.onChangeDoubleTapStep,
     this.onChangeAllowBackgroundAudio,
     this.onLockChanged,
+    this.isSessionOwner,
   });
 
   @override
   State<BiliMediaKitPlayer> createState() => _BiliMediaKitPlayerState();
 }
 
-class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
+class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBindingObserver {
   final FocusNode _focusNode = FocusNode();
+  VoidCallback? _activeSheetRefresh;
 
   // 高频进度数据独立 ValueNotifier，避免每秒触发数十次整树 setState
   late final ValueNotifier<_ProgressSnapshot> _progressNotifier;
@@ -398,10 +409,13 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _doubleTapStepSec = widget.doubleTapStepSec;
     final st = widget.player.state;
     _isPlaying = st.playing;
     _isBuffering = st.buffering;
+    _speed = st.rate > 0 ? st.rate : 1.0;
+    _shadersSuspendedForHighRate = shouldSuspendHeavyShadersForRate(_speed);
     _volState = VolumeMemoryState(initialVolume: st.volume);
     if (!isDesktopPlatform) {
       _syncMobileHardwareMetrics();
@@ -487,8 +501,22 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
         }
       }),
       s.rate.listen((r) {
-        if (mounted && !_isLongPress2x && (r - _speed).abs() > 0.01) {
+        if (!mounted || _isLongPress2x) return;
+        if ((r - _speed).abs() > 0.01) {
           setState(() => _speed = r);
+        }
+        final nextSuspend = shouldSuspendHeavyShadersForRate(r);
+        if (nextSuspend != _shadersSuspendedForHighRate) {
+          _shadersSuspendedForHighRate = nextSuspend;
+          unawaited(
+            applyMpvEnhancements(
+              widget.player,
+              interpolationEnabled: widget.interpolationEnabled,
+              interpolationMode: widget.interpolationMode,
+              anime4kMode: widget.anime4kMode,
+              playbackRate: r,
+            ),
+          );
         }
       }),
     ]);
@@ -516,6 +544,29 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
       }
       _applySystemFullscreen(widget.isFullscreen);
       _syncClockTimer();
+    }
+    if (_activeSheetRefresh != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _activeSheetRefresh?.call();
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _hold2xController.cancel();
+      if (_isLongPress2x) {
+        if (mounted) {
+          setState(() => _isLongPress2x = false);
+        } else {
+          _isLongPress2x = false;
+        }
+        _applyPlaybackRate(_speed);
+      }
     }
   }
 
@@ -554,6 +605,8 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _activeSheetRefresh = null;
     if (isDesktopPlatform) {
       HardwareKeyboard.instance.removeHandler(_onHardwareKey);
     }
@@ -570,11 +623,14 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
     }
     _progressNotifier.dispose();
     _focusNode.dispose();
-    if (_brightnessModified) {
-      MobileDeviceBridge.instance.resetBrightness();
-    }
-    if (_appliedSystemFullscreen) {
-      _applySystemFullscreen(false);
+    final isOwner = widget.isSessionOwner?.call() ?? true;
+    if (isOwner) {
+      if (_brightnessModified) {
+        MobileDeviceBridge.instance.resetBrightness();
+      }
+      if (_appliedSystemFullscreen) {
+        _applySystemFullscreen(false);
+      }
     }
     super.dispose();
   }
@@ -920,19 +976,30 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
           borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
         ),
         builder: (sheetCtx) => StatefulBuilder(
-          builder: (_, setSheetState) => SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
-              child: _buildPanelContent(
-                mode: mode,
-                onClose: () => Navigator.of(sheetCtx).pop(),
-                onRefreshPanel: () => setSheetState(() {}),
+          builder: (_, setSheetState) {
+            _activeSheetRefresh = () {
+              if (sheetCtx.mounted) {
+                setSheetState(() {});
+              }
+            };
+            return SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
+                child: _buildPanelContent(
+                  mode: mode,
+                  onClose: () => Navigator.of(sheetCtx).pop(),
+                  onRefreshPanel: () {
+                    if (sheetCtx.mounted) setSheetState(() {});
+                  },
+                ),
               ),
-            ),
-          ),
+            );
+          },
         ),
-      );
+      ).whenComplete(() {
+        _activeSheetRefresh = null;
+      });
     }
   }
 
@@ -1489,12 +1556,20 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                           },
                                           onScrubEnd: () {
                                             final latest = _progressNotifier.value;
+                                            if (!latest.isScrubbing) return;
                                             _seekGuard.markSeek(latest.scrubPos);
                                             widget.player.seek(latest.scrubPos);
                                             _progressNotifier.value = latest.copyWith(
                                               position: latest.scrubPos,
                                               isScrubbing: false,
                                             );
+                                            _resetAutoHide();
+                                          },
+                                          onScrubCancel: () {
+                                            final latest = _progressNotifier.value;
+                                            if (latest.isScrubbing) {
+                                              _progressNotifier.value = latest.copyWith(isScrubbing: false);
+                                            }
                                             _resetAutoHide();
                                           },
                                         );
@@ -1532,21 +1607,31 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> {
                                           icon: const Icon(Icons.skip_next, color: Colors.white, size: 20),
                                         ),
                                       const SizedBox(width: 2),
-                                      ValueListenableBuilder<_ProgressSnapshot>(
-                                        valueListenable: _progressNotifier,
-                                        builder: (_, snap, __) {
-                                          final disp = snap.isScrubbing ? snap.scrubPos : snap.position;
-                                          return Text(
-                                            '${_formatDur(disp)} / ${_formatDur(snap.duration)}',
-                                            style: TextStyle(
-                                              color: const Color(0xEEFFFFFF),
-                                              fontSize: isCompactMobile ? 10.5 : 11,
-                                              fontFeatures: const [FontFeature.tabularFigures()],
-                                            ),
-                                          );
-                                        },
+                                      Expanded(
+                                        child: ValueListenableBuilder<_ProgressSnapshot>(
+                                          valueListenable: _progressNotifier,
+                                          builder: (_, snap, __) {
+                                            final disp = snap.isScrubbing ? snap.scrubPos : snap.position;
+                                            return Align(
+                                              alignment: Alignment.centerLeft,
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                alignment: Alignment.centerLeft,
+                                                child: Text(
+                                                  '${_formatDur(disp)} / ${_formatDur(snap.duration)}',
+                                                  maxLines: 1,
+                                                  style: TextStyle(
+                                                    color: const Color(0xEEFFFFFF),
+                                                    fontSize: isCompactMobile ? 10.5 : 11,
+                                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                                  ),
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
                                       ),
-                                      const Spacer(),
+                                      const SizedBox(width: 4),
                                       _barButton(
                                         '画质',
                                         active: enhanceActive,

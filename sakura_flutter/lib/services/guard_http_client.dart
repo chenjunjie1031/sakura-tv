@@ -63,9 +63,10 @@ class GuardHttpClient {
       res = next.$1;
       setCookies = next.$2;
     }
-    if (!res.body.contains('/_guard/auto.js')) {
-      _mergeNormalCookies(setCookies);
+    if (res.body.contains('/_guard/auto.js')) {
+      throw StateError('站点安全校验未通过，请点击重试');
     }
+    _mergeNormalCookies(setCookies);
     return res;
   }
 
@@ -110,10 +111,12 @@ class GuardHttpClient {
         setCookies[c.name] = c.value;
       }
     }
-    final bytes = await resp.fold<BytesBuilder>(
-      BytesBuilder(copy: false),
-      (b, chunk) => b..add(chunk),
-    );
+    final bytes = await resp
+        .fold<BytesBuilder>(
+          BytesBuilder(copy: false),
+          (b, chunk) => b..add(chunk),
+        )
+        .timeout(const Duration(seconds: 25));
     final body = utf8.decode(bytes.takeBytes(), allowMalformed: true);
     return (GuardResponse(resp.statusCode, body), setCookies);
   }
@@ -134,6 +137,7 @@ class GuardHttpClient {
       final guard = setCookies['guard'] ?? _cookies['guard'];
       if (guard != null && guard.length >= 13) {
         final guardret = _computeGuardret(guard);
+        if (guardret.isEmpty) return;
         String? guardpow = _cookies['guardpow'];
         final m = _powRegex.firstMatch(html);
         if (m != null) {
@@ -185,8 +189,10 @@ class GuardHttpClient {
   }
 
   static String _computeGuardret(String guard) {
+    if (guard.length < 13) return '';
     final key = guard.substring(0, 8);
-    final num = int.parse(guard.substring(12), radix: 10);
+    final num = int.tryParse(guard.substring(12), radix: 10);
+    if (num == null) return '';
     final plain = (num * 2 + 16).toString();
     return base64Encode(_rc4(plain, key));
   }

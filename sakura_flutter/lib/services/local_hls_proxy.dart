@@ -23,6 +23,7 @@ class LocalHlsProxy {
 
   HttpServer? _server;
   int _port = 0;
+  Future<int>? _startingFuture;
 
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 12)
@@ -47,9 +48,23 @@ class LocalHlsProxy {
   static final int _maxPrefetchTotalBytes =
       (Platform.isAndroid || Platform.isIOS) ? 20 * 1024 * 1024 : 36 * 1024 * 1024;
 
-  Future<int> ensureStarted() async {
+  Future<int> ensureStarted() {
+    final inflight = _startingFuture;
+    if (inflight != null) return inflight;
+    final future = _ensureStartedImpl();
+    _startingFuture = future;
+    future.whenComplete(() {
+      if (identical(_startingFuture, future)) {
+        _startingFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<int> _ensureStartedImpl() async {
+    var rebuilt = false;
     if (_server != null && _port > 0) {
-      // iOS 切后台恢复时校验本地回环端口是否仍存活，异常则自动重建
+      // iOS 切后台恢复时校验本地回环端口是否仍存活，异常则自动重建并清理含旧端口的缓存
       if (Platform.isIOS) {
         try {
           final sock = await Socket.connect(
@@ -65,6 +80,7 @@ class LocalHlsProxy {
           } catch (_) {}
           _server = null;
           _port = 0;
+          rebuilt = true;
         }
       } else {
         return _port;
@@ -73,6 +89,10 @@ class LocalHlsProxy {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: true);
     _server = server;
     _port = server.port;
+    if (rebuilt) {
+      // 端口变化后必须清空旧端口重写过的 m3u8 元数据与预取缓存，防止命中失效旧端口 URL
+      handleMemoryPressure();
+    }
     server.listen(_handleRequest, onError: (_) {});
     return _port;
   }

@@ -15,17 +15,25 @@ class LibrarySlice {
 class SakuraAppState extends ChangeNotifier {
   final _repo = YhdmtvRepository.instance;
   final UserLibraryStore libraryStore = UserLibraryStore.instance;
+  bool _disposed = false;
 
   SakuraAppState() {
     libraryStore.addListener(_onLibraryStoreChanged);
   }
 
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   void _onLibraryStoreChanged() {
-    notifyListeners();
+    _safeNotify();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     libraryStore.removeListener(_onLibraryStoreChanged);
     super.dispose();
   }
@@ -118,6 +126,8 @@ class SakuraAppState extends ChangeNotifier {
   bool libraryLoading = false;
   bool libraryLoadingMore = false;
   String? libraryError;
+  int _libraryGen = 0;
+  String? _libraryLoadingKey;
 
   String _libKey([int? cat, int? year]) => '${cat ?? selectedCategory}_${year ?? selectedYear}';
   LibrarySlice? get currentLibrarySlice => libraryCache[_libKey()];
@@ -125,10 +135,12 @@ class SakuraAppState extends ChangeNotifier {
   void selectLibraryFilter({int? categoryId, int? yearId}) {
     final c = categoryId ?? selectedCategory;
     final y = yearId ?? selectedYear;
+    if (c == selectedCategory && y == selectedYear) return;
     selectedCategory = c;
     selectedYear = y;
     libraryError = null;
-    notifyListeners();
+    libraryLoadingMore = false;
+    _safeNotify();
     ensureLibraryLoaded();
   }
 
@@ -137,19 +149,37 @@ class SakuraAppState extends ChangeNotifier {
     final year = selectedYear;
     final key = _libKey(cat, year);
     final existing = libraryCache[key];
-    if (!forceRefresh && (existing != null || libraryLoading)) return;
+    if (!forceRefresh && existing != null) {
+      if (libraryLoading && _libraryLoadingKey != key) {
+        libraryLoading = false;
+        _libraryLoadingKey = null;
+        _safeNotify();
+      }
+      return;
+    }
+    if (!forceRefresh && libraryLoading && _libraryLoadingKey == key) return;
+
+    final gen = ++_libraryGen;
+    _libraryLoadingKey = key;
     libraryLoading = existing == null;
     libraryError = null;
-    notifyListeners();
+    _safeNotify();
     try {
       final res = await _repo.getVodList(categoryId: cat, yearId: year, page: 1);
       libraryCache[key] = LibrarySlice(page: res.page, totalPages: res.totalPages, items: res.items);
-      libraryLoading = false;
-      notifyListeners();
+      if (gen == _libraryGen) {
+        libraryLoading = false;
+        _libraryLoadingKey = null;
+        libraryError = null;
+      }
+      _safeNotify();
     } catch (e) {
-      if (existing == null) libraryError = e.toString();
-      libraryLoading = false;
-      notifyListeners();
+      if (gen == _libraryGen) {
+        if (libraryCache[key] == null) libraryError = e.toString();
+        libraryLoading = false;
+        _libraryLoadingKey = null;
+        _safeNotify();
+      }
     }
   }
 
@@ -159,19 +189,25 @@ class SakuraAppState extends ChangeNotifier {
     final key = _libKey(cat, year);
     final cur = libraryCache[key];
     if (cur == null || libraryLoadingMore || cur.page >= cur.totalPages) return;
+    final gen = _libraryGen;
     libraryLoadingMore = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final res = await _repo.getVodList(categoryId: cat, yearId: year, page: cur.page + 1);
-      final seen = <String>{for (final it in cur.items) '${it.id}_${it.categoryId}'};
-      final merged = [...cur.items];
+      final latest = libraryCache[key] ?? cur;
+      final seen = <String>{for (final it in latest.items) '${it.id}_${it.categoryId}'};
+      final merged = [...latest.items];
       for (final it in res.items) {
         if (seen.add('${it.id}_${it.categoryId}')) merged.add(it);
       }
       libraryCache[key] = LibrarySlice(page: res.page, totalPages: res.totalPages, items: merged);
+    } catch (_) {
+      // 网络抖动时静默恢复按钮，允许用户再次点击加载下一页
     } finally {
-      libraryLoadingMore = false;
-      notifyListeners();
+      if (gen == _libraryGen) {
+        libraryLoadingMore = false;
+      }
+      _safeNotify();
     }
   }
 
@@ -257,38 +293,63 @@ class SakuraAppState extends ChangeNotifier {
     }
   }
 
-  // 5. 搜索状态（返回不丢关键词与结果）
+  // 5. 搜索状态（返回不丢关键词与结果，带代际号防慢请求乱序覆盖与重复翻页）
   String searchQuery = '';
   PagedAnimeResult? searchResult;
   List<AnimeCard> searchItems = [];
   bool searchLoading = false;
+  bool searchLoadingMore = false;
   String? searchError;
+  int _searchGen = 0;
 
   Future<void> doSearch(String keyword, {int page = 1, bool append = false}) async {
     final k = keyword.trim();
     if (k.isEmpty) return;
+    if (append && (searchLoading || searchLoadingMore)) return;
+    final gen = append ? _searchGen : ++_searchGen;
     searchQuery = k;
-    if (!append) searchLoading = true;
+    if (append) {
+      searchLoadingMore = true;
+    } else {
+      searchLoading = true;
+      searchLoadingMore = false;
+    }
     searchError = null;
-    notifyListeners();
+    _safeNotify();
     try {
       final res = await _repo.search(k, page: page);
+      if (gen != _searchGen) return;
       searchResult = res;
-      searchItems = append ? [...searchItems, ...res.items] : res.items;
+      if (append) {
+        final seen = <String>{for (final it in searchItems) '${it.id}_${it.categoryId}'};
+        final merged = [...searchItems];
+        for (final it in res.items) {
+          if (seen.add('${it.id}_${it.categoryId}')) merged.add(it);
+        }
+        searchItems = merged;
+      } else {
+        searchItems = res.items;
+      }
       searchLoading = false;
-      notifyListeners();
+      searchLoadingMore = false;
+      _safeNotify();
     } catch (e) {
+      if (gen != _searchGen) return;
       if (!append) searchError = e.toString();
       searchLoading = false;
-      notifyListeners();
+      searchLoadingMore = false;
+      _safeNotify();
     }
   }
 
   void clearSearch() {
+    _searchGen++;
     searchQuery = '';
     searchResult = null;
     searchItems = [];
+    searchLoading = false;
+    searchLoadingMore = false;
     searchError = null;
-    notifyListeners();
+    _safeNotify();
   }
 }
