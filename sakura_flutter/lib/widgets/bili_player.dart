@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../models/models.dart';
 import '../services/anime4k_shaders.dart';
 import '../services/desktop_window_bridge.dart';
+import '../services/local_hls_proxy.dart';
 import '../services/mobile_device_bridge.dart';
 import 'player_shortcut_controller.dart';
 import 'sakura_widgets.dart';
@@ -508,6 +509,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
         final nextSuspend = shouldSuspendHeavyShadersForRate(r);
         if (nextSuspend != _shadersSuspendedForHighRate) {
           _shadersSuspendedForHighRate = nextSuspend;
+          LocalHlsProxy.instance.setHighSpeedMode(nextSuspend);
           unawaited(
             applyMpvEnhancements(
               widget.player,
@@ -696,6 +698,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
   /// 切回常速（<= 1.25x）立即毫秒级热恢复，彻底解决三端（尤其 iOS）开 Anime4K 倍速卡顿问题。
   void _applyPlaybackRate(double rate) {
     final nextSuspend = shouldSuspendHeavyShadersForRate(rate);
+    LocalHlsProxy.instance.setHighSpeedMode(nextSuspend);
     widget.player.setRate(rate);
     if (nextSuspend != _shadersSuspendedForHighRate) {
       _shadersSuspendedForHighRate = nextSuspend;
@@ -2682,10 +2685,13 @@ Future<void> applyMpvEnhancements(
     await safeSet('tls-verify', 'no');
     await safeSet('cache', 'yes');
     await safeSet('cache-pause-initial', 'no');
-    await safeSet('demuxer-max-bytes', '32MiB');
-    await safeSet('demuxer-max-back-bytes', '16MiB');
-    await safeSet('demuxer-readahead-secs', '25');
+    await safeSet('cache-pause-wait', '1');
+    await safeSet('demuxer-max-bytes', '64MiB');
+    await safeSet('demuxer-max-back-bytes', '24MiB');
+    await safeSet('demuxer-readahead-secs', '90');
+    await safeSet('cache-secs', '90');
     await safeSet('network-timeout', '15');
+    await safeSet('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2');
     await safeSet('hls-bitrate', 'max');
     // 启用精确帧 Seek + 跳过非目标中间帧，彻底修复 TS 分片关键帧间隔 > 5s 时双击快进弹回原位问题
     await safeSet('hr-seek', 'yes');
@@ -2713,10 +2719,13 @@ Future<void> applyMpvEnhancements(
   await safeSet('tls-verify', 'no');
   await safeSet('cache', 'yes');
   await safeSet('cache-pause-initial', 'no');
-  await safeSet('demuxer-max-bytes', '48MiB');
-  await safeSet('demuxer-max-back-bytes', '24MiB');
-  await safeSet('demuxer-readahead-secs', '30');
+  await safeSet('cache-pause-wait', '1');
+  await safeSet('demuxer-max-bytes', isOffscreenVo ? '160MiB' : '96MiB');
+  await safeSet('demuxer-max-back-bytes', isOffscreenVo ? '48MiB' : '32MiB');
+  await safeSet('demuxer-readahead-secs', isOffscreenVo ? '180' : '120');
+  await safeSet('cache-secs', isOffscreenVo ? '180' : '120');
   await safeSet('network-timeout', '15');
+  await safeSet('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2');
   await safeSet('hls-bitrate', 'max');
   // 启用精确帧 Seek + 丢弃过渡中间帧，修复三端双击/键盘快进 5 秒反而跳回分片起点的问题
   await safeSet('hr-seek', 'yes');

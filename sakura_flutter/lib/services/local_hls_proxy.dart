@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import '../models/models.dart';
 
 class _CachedPayload {
@@ -16,37 +17,89 @@ class _CachedPayload {
 /// 1. 持久 Keep-Alive 连接池 + Dart 原生 TLS/BoringSSL，避免每个切片重复握手并规避 mbedTLS -0x6600；
 /// 2. 自动去除 Referer，兼容第三方 CDN；
 /// 3. 自动剔除 #EXT-X-DISCONTINUITY 插播广告切片块；
-/// 4. m3u8 / AES-128 key 内存缓存 + 下一 TS 分片后台静默预取（0ms 内存秒吐，显著降低卡顿）。
+/// 4. m3u8 / AES-128 key 内存缓存与预热；
+/// 5. 多路并发优先级预取 + Single-Flight 在途请求合并（零重复下载）+ 2.0x 高倍速自适应扩窗，突破单连接限速。
 class LocalHlsProxy {
   LocalHlsProxy._();
   static final LocalHlsProxy instance = LocalHlsProxy._();
+
+  @visibleForTesting
+  factory LocalHlsProxy.forTesting() => LocalHlsProxy._();
 
   HttpServer? _server;
   int _port = 0;
   Future<int>? _startingFuture;
 
   final HttpClient _http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 12)
-    ..idleTimeout = const Duration(seconds: 45)
-    ..maxConnectionsPerHost = 12
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..idleTimeout = const Duration(seconds: 60)
+    ..maxConnectionsPerHost = 20
     ..autoUncompress = true
     ..badCertificateCallback = (cert, host, port) => true;
 
   // m3u8 与 AES-128 enc.key 小对象缓存（5 分钟有效，Seek/重播零往返）
   final LinkedHashMap<String, _CachedPayload> _metaCache = LinkedHashMap();
-  static const int _maxMetaEntries = 40;
+  final Set<String> _metaPrefetchInFlight = {};
+  static const int _maxMetaEntries = 48;
   static const int _metaTtlMs = 5 * 60 * 1000;
 
-  // 有序分片链（当前分片 URL -> 下一个分片 URL）用于精准后台预取
+  // 有序分片链（当前分片 URL -> 下一个分片 URL）用于精准并发前瞻预取
   final Map<String, String> _nextSegmentMap = {};
-  // 下一分片预取内存缓存（前瞻最多 2 步、最多 4 个分片、总内存 <= 36MB，消费即删，零内存泄漏）
+  // 分片预取内存缓存（消费即删，配合平台分级内存红线防 OOM / Jetsam）
   final LinkedHashMap<String, _CachedPayload> _prefetchCache = LinkedHashMap();
-  final Set<String> _prefetchInFlight = {};
+  // 在途预取 Single-Flight 表：mpv 请求命中正在预取的分片时直接复用同一 Future，零重复拉流
+  final Map<String, Future<_CachedPayload?>> _prefetchInFlight = {};
+  // 按距当前播放位置由近到远排序的待发预取队列，确保下一片始终最高优先级
+  final List<String> _prefetchQueue = [];
+  int _activePrefetches = 0;
+  int _prefetchEpoch = 0;
   int _prefetchTotalBytes = 0;
-  static final int _maxPrefetchSegments = (Platform.isAndroid || Platform.isIOS) ? 3 : 4;
-  static const int _maxPrefetchBytes = 12 * 1024 * 1024;
-  static final int _maxPrefetchTotalBytes =
-      (Platform.isAndroid || Platform.isIOS) ? 20 * 1024 * 1024 : 36 * 1024 * 1024;
+  bool _highSpeedMode = false;
+  String? _lastServedSegmentUrl;
+
+  static const int _maxPrefetchBytes = 16 * 1024 * 1024;
+  static final int _maxPrefetchSegments = Platform.isIOS ? 12 : (Platform.isAndroid ? 14 : 20);
+  static final int _maxPrefetchTotalBytes = Platform.isIOS
+      ? 48 * 1024 * 1024
+      : (Platform.isAndroid ? 64 * 1024 * 1024 : 128 * 1024 * 1024);
+
+  int get _prefetchDepth {
+    if (Platform.isIOS) return _highSpeedMode ? 9 : 6;
+    if (Platform.isAndroid) return _highSpeedMode ? 10 : 7;
+    return _highSpeedMode ? 14 : 10;
+  }
+
+  int get _maxConcurrentPrefetches {
+    if (Platform.isIOS) return _highSpeedMode ? 5 : 3;
+    if (Platform.isAndroid) return _highSpeedMode ? 5 : 4;
+    return _highSpeedMode ? 7 : 5;
+  }
+
+  /// 倍速联动：1.5x / 2.0x 高倍速时自动拉宽前瞻窗口并提高并发路数，对抗 CDN 单连接限速
+  void setHighSpeedMode(bool enabled) {
+    if (_highSpeedMode == enabled) return;
+    _highSpeedMode = enabled;
+    if (enabled && _lastServedSegmentUrl != null) {
+      _schedulePrefetchNext(_lastServedSegmentUrl!);
+    }
+  }
+
+  @visibleForTesting
+  int get prefetchDepthForTesting => _prefetchDepth;
+
+  @visibleForTesting
+  int get maxConcurrentPrefetchesForTesting => _maxConcurrentPrefetches;
+
+  @visibleForTesting
+  Future<void> closeForTesting() async {
+    handleMemoryPressure();
+    try {
+      await _server?.close(force: true);
+    } catch (_) {}
+    _server = null;
+    _port = 0;
+    _http.close(force: true);
+  }
 
   Future<int> ensureStarted() {
     final inflight = _startingFuture;
@@ -103,11 +156,14 @@ class LocalHlsProxy {
     return 'http://127.0.0.1:$p/p?u=$encoded';
   }
 
-  /// 切集或离开播放页时释放预取切片内存
+  /// 切集或离开播放页时释放预取切片内存并中止过期预取任务
   void clearPrefetch() {
+    _prefetchEpoch++;
+    _prefetchQueue.clear();
     _prefetchCache.clear();
     _prefetchInFlight.clear();
     _prefetchTotalBytes = 0;
+    _lastServedSegmentUrl = null;
     if (_nextSegmentMap.length > 2000) {
       _nextSegmentMap.clear();
     }
@@ -117,6 +173,7 @@ class LocalHlsProxy {
   void handleMemoryPressure() {
     clearPrefetch();
     _metaCache.clear();
+    _metaPrefetchInFlight.clear();
     _nextSegmentMap.clear();
   }
 
@@ -149,13 +206,44 @@ class LocalHlsProxy {
     }
   }
 
-  void _schedulePrefetchNext(String currentUrl, {int depth = 2}) {
-    var cursor = currentUrl;
-    for (var step = 0; step < depth; step++) {
+  void _schedulePrefetchNext(String anchorUrl, {bool includeAnchor = false}) {
+    final targets = <String>[];
+    if (includeAnchor && anchorUrl.isNotEmpty) {
+      targets.add(anchorUrl);
+    }
+    var cursor = anchorUrl;
+    final depth = _prefetchDepth;
+    while (targets.length < depth) {
       final nextUrl = _nextSegmentMap[cursor];
       if (nextUrl == null || nextUrl.isEmpty) break;
+      targets.add(nextUrl);
       cursor = nextUrl;
-      if (_prefetchCache.containsKey(nextUrl) || _prefetchInFlight.contains(nextUrl)) {
+    }
+    if (targets.isEmpty) return;
+
+    // 剔除队列里不再属于当前播放前瞻窗口的旧分片（Seek 大幅跳转后立刻切换带宽给新位置）
+    final windowSet = targets.toSet();
+    _prefetchQueue.removeWhere((u) => !windowSet.contains(u));
+
+    // 按距离从近到远重排待发队列，确保紧邻下一片永远最先抢占空闲连接
+    final orderedPending = <String>[];
+    for (final url in targets) {
+      if (_prefetchCache.containsKey(url) || _prefetchInFlight.containsKey(url)) {
+        continue;
+      }
+      orderedPending.add(url);
+    }
+    _prefetchQueue
+      ..clear()
+      ..addAll(orderedPending);
+    _pumpPrefetchQueue();
+  }
+
+  void _pumpPrefetchQueue() {
+    final limit = _maxConcurrentPrefetches;
+    while (_activePrefetches < limit && _prefetchQueue.isNotEmpty) {
+      final nextUrl = _prefetchQueue.removeAt(0);
+      if (_prefetchCache.containsKey(nextUrl) || _prefetchInFlight.containsKey(nextUrl)) {
         continue;
       }
       _startSinglePrefetch(nextUrl);
@@ -163,9 +251,25 @@ class LocalHlsProxy {
   }
 
   void _startSinglePrefetch(String nextUrl) {
-    _prefetchInFlight.add(nextUrl);
+    final epoch = _prefetchEpoch;
+    _activePrefetches++;
+    final future = _downloadSegmentPayload(nextUrl, epoch);
+    _prefetchInFlight[nextUrl] = future;
 
-    unawaited(() async {
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_prefetchInFlight[nextUrl], future)) {
+          _prefetchInFlight.remove(nextUrl);
+        }
+        _activePrefetches = (_activePrefetches - 1).clamp(0, 1 << 20);
+        _pumpPrefetchQueue();
+      }),
+    );
+  }
+
+  Future<_CachedPayload?> _downloadSegmentPayload(String nextUrl, int epoch) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (epoch != _prefetchEpoch) return null;
       try {
         final uri = Uri.parse(nextUrl);
         final req = await _http.getUrl(uri);
@@ -174,40 +278,93 @@ class LocalHlsProxy {
         final resp = await req.close().timeout(const Duration(seconds: 12));
         if (resp.statusCode < 200 || resp.statusCode >= 300) {
           await resp.drain<void>();
-          return;
+          if (attempt == 0 && resp.statusCode >= 500) {
+            await Future<void>.delayed(const Duration(milliseconds: 180));
+            continue;
+          }
+          return null;
         }
         if (resp.contentLength > _maxPrefetchBytes) {
           await resp.drain<void>();
-          return;
+          return null;
         }
         final bb = BytesBuilder(copy: false);
         var tooLarge = false;
-        await for (final chunk in resp) {
+        await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
+          if (epoch != _prefetchEpoch) {
+            return null;
+          }
           if (bb.length + chunk.length > _maxPrefetchBytes) {
             tooLarge = true;
             break;
           }
           bb.add(chunk);
         }
-        if (tooLarge) return;
+        if (tooLarge) return null;
         final ct = resp.headers.contentType?.mimeType ?? 'video/mp2t';
         final data = bb.takeBytes();
-        final prev = _prefetchCache.remove(nextUrl);
-        if (prev != null) {
-          _prefetchTotalBytes = (_prefetchTotalBytes - prev.bytes.length).clamp(0, 1 << 30);
-        }
-        _prefetchCache[nextUrl] = _CachedPayload(
+        if (data.isEmpty) return null;
+        final payload = _CachedPayload(
           data,
           ct,
           DateTime.now().millisecondsSinceEpoch,
         );
-        _prefetchTotalBytes += data.length;
-        _evictPrefetchIfNeeded();
+        if (epoch == _prefetchEpoch) {
+          final prev = _prefetchCache.remove(nextUrl);
+          if (prev != null) {
+            _prefetchTotalBytes = (_prefetchTotalBytes - prev.bytes.length).clamp(0, 1 << 30);
+          }
+          _prefetchCache[nextUrl] = payload;
+          _prefetchTotalBytes += data.length;
+          _evictPrefetchIfNeeded();
+        }
+        return payload;
+      } catch (_) {
+        if (attempt == 0 && epoch == _prefetchEpoch) {
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+          continue;
+        }
+      }
+    }
+    return null;
+  }
+
+  void _prefetchMetaKey(String keyUrl) {
+    if (keyUrl.isEmpty || _getMeta(keyUrl) != null || !_metaPrefetchInFlight.add(keyUrl)) {
+      return;
+    }
+    unawaited(() async {
+      try {
+        final req = await _http.getUrl(Uri.parse(keyUrl));
+        req.headers.set(HttpHeaders.userAgentHeader, SiteConstants.userAgent);
+        req.headers.removeAll(HttpHeaders.refererHeader);
+        final resp = await req.close().timeout(const Duration(seconds: 10));
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          final bb = await resp
+              .fold<BytesBuilder>(BytesBuilder(copy: false), (b, c) => b..add(c))
+              .timeout(const Duration(seconds: 10));
+          final bytes = bb.takeBytes();
+          if (bytes.isNotEmpty && bytes.length <= 4096) {
+            final ct = resp.headers.contentType?.mimeType ?? 'application/octet-stream';
+            _putMeta(keyUrl, bytes, ct);
+          }
+        } else {
+          await resp.drain<void>();
+        }
       } catch (_) {
       } finally {
-        _prefetchInFlight.remove(nextUrl);
+        _metaPrefetchInFlight.remove(keyUrl);
       }
     }());
+  }
+
+  void _writeSegmentPayload(HttpRequest req, _CachedPayload payload) {
+    req.response.persistentConnection = true;
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(HttpHeaders.contentTypeHeader, payload.contentType);
+    req.response.headers.contentLength = payload.bytes.length;
+    req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    req.response.add(payload.bytes);
   }
 
   Future<void> _handleRequest(HttpRequest req) async {
@@ -235,24 +392,38 @@ class LocalHlsProxy {
           return;
         }
 
-        // 2) 命中下一分片预取缓存：0ms 内存秒吐，同时前瞻预取后续 2 片
+        // 2) 命中已完成的预取缓存：0ms 内存秒吐，同时立即推进前瞻窗口
         final segHit = _prefetchCache.remove(target);
         if (segHit != null) {
           _prefetchTotalBytes = (_prefetchTotalBytes - segHit.bytes.length).clamp(0, 1 << 30);
+          _lastServedSegmentUrl = target;
           _schedulePrefetchNext(target);
-          req.response.persistentConnection = true;
-          req.response.statusCode = HttpStatus.ok;
-          req.response.headers.set(HttpHeaders.contentTypeHeader, segHit.contentType);
-          req.response.headers.contentLength = segHit.bytes.length;
-          req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-          req.response.add(segHit.bytes);
+          _writeSegmentPayload(req, segHit);
           await req.response.close();
           return;
         }
+
+        // 3) Single-Flight 命中正在后台预取中的同分片：直接复用在途下载，杜绝向 CDN 重复拉取同一切片
+        final inflight = _prefetchInFlight[target];
+        if (inflight != null) {
+          _lastServedSegmentUrl = target;
+          _schedulePrefetchNext(target);
+          final payload = await inflight;
+          if (payload != null) {
+            final cachedCopy = _prefetchCache.remove(target);
+            if (cachedCopy != null) {
+              _prefetchTotalBytes = (_prefetchTotalBytes - cachedCopy.bytes.length).clamp(0, 1 << 30);
+            }
+            _writeSegmentPayload(req, payload);
+            await req.response.close();
+            return;
+          }
+        }
       }
 
-      // 3) 未命中缓存：流式代理直连，若为已知分片则并发预取下一分片
+      // 4) 未命中缓存：流式代理直连，若为已知分片则立即并发预取后续分片窗口
       if (isGetNoRange && _nextSegmentMap.containsKey(target)) {
+        _lastServedSegmentUrl = target;
         _schedulePrefetchNext(target);
       }
 
@@ -339,13 +510,16 @@ class LocalHlsProxy {
   String _rewritePlaylistAndIndex(String playlist, Uri baseUri) {
     final sb = StringBuffer();
     final mediaSegments = <String>[];
+    final keyUrls = <String>{};
     for (final raw in const LineSplitter().convert(playlist)) {
       final line = raw.trim();
       if (line.isEmpty) continue;
       if (line.startsWith('#')) {
         if (line.contains('URI="')) {
+          final isKeyLine = line.startsWith('#EXT-X-KEY');
           final replaced = line.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (m) {
             final abs = baseUri.resolve(m.group(1)!).toString();
+            if (isKeyLine) keyUrls.add(abs);
             return 'URI="${_wrapSync(abs)}"';
           });
           sb.writeln(replaced);
@@ -361,15 +535,20 @@ class LocalHlsProxy {
       }
     }
 
-    // 建立顺序切片预取索引，并立即预热首片后的第二片
-    if (mediaSegments.length >= 2) {
+    // 预热 AES-128 解密密钥，减少首帧解密往返延迟
+    for (final k in keyUrls.take(2)) {
+      _prefetchMetaKey(k);
+    }
+
+    // 建立顺序切片预取索引，并立即并发预热首片 + 后续多片窗口
+    if (mediaSegments.isNotEmpty) {
       if (_nextSegmentMap.length > 1500) {
         _nextSegmentMap.clear();
       }
       for (var i = 0; i < mediaSegments.length - 1; i++) {
         _nextSegmentMap[mediaSegments[i]] = mediaSegments[i + 1];
       }
-      _schedulePrefetchNext(mediaSegments.first);
+      _schedulePrefetchNext(mediaSegments.first, includeAnchor: true);
     }
 
     return sb.toString();

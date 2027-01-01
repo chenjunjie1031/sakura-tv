@@ -134,7 +134,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     _allowBackgroundAudio = savedPrefs.allowBackgroundAudio;
     _player = Player(
       configuration: PlayerConfiguration(
-        bufferSize: Platform.isIOS ? 28 * 1024 * 1024 : (Platform.isAndroid ? 36 * 1024 * 1024 : 48 * 1024 * 1024),
+        bufferSize: Platform.isIOS ? 48 * 1024 * 1024 : (Platform.isAndroid ? 64 * 1024 * 1024 : 96 * 1024 * 1024),
       ),
     );
     _videoController = VideoController(_player);
@@ -357,6 +357,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
         MobileDeviceBridge.instance.setKeepScreenOn(false);
         MobileDeviceBridge.instance.resetBrightness();
       }
+      LocalHlsProxy.instance.setHighSpeedMode(false);
       LocalHlsProxy.instance.clearPrefetch();
     }
     _persistWatchProgress(immediate: true);
