@@ -190,6 +190,58 @@ class LocalHlsProxy {
     return 'http://127.0.0.1:$p/p?u=$encoded';
   }
 
+  /// 复用代理持久 Keep-Alive 连接池探测线路可用性，并在成功时顺手把重写后的 m3u8 + 时间线写入缓存：
+  /// 选定最佳源开播时直接 0ms 内存秒吐 m3u8 且复用已握手 TLS 连接，省掉一整次网络 RTT。
+  Future<bool> probeAndPreheatM3u8(
+    String remoteUrl, {
+    Duration timeout = const Duration(milliseconds: 1800),
+  }) async {
+    try {
+      await ensureStarted();
+      if (_getMeta(remoteUrl) != null) return true;
+      final uri = Uri.parse(remoteUrl);
+      final req = await _http.getUrl(uri).timeout(timeout);
+      req.headers.set(HttpHeaders.userAgentHeader, SiteConstants.userAgent);
+      req.headers.removeAll(HttpHeaders.refererHeader);
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        await resp.drain<void>();
+        return false;
+      }
+      final ct = resp.headers.contentType?.mimeType ?? '';
+      final isM3u8 = uri.path.toLowerCase().endsWith('.m3u8') || ct.contains('mpegurl');
+      if (!isM3u8) {
+        // 非 HLS 直链仅验首包可读即返回，不下载完整大文件
+        await for (final _ in resp.timeout(timeout)) {
+          break;
+        }
+        return true;
+      }
+      final bb = BytesBuilder(copy: false);
+      const maxProbePlaylistBytes = 2 * 1024 * 1024;
+      await for (final chunk in resp.timeout(timeout)) {
+        if (bb.length + chunk.length > maxProbePlaylistBytes) {
+          return false;
+        }
+        bb.add(chunk);
+      }
+      final rawText = utf8.decode(bb.takeBytes(), allowMalformed: true);
+      if (!rawText.contains('#EXTM3U')) return false;
+      final cleaned = rawText.contains('#EXT-X-DISCONTINUITY') ? _stripM3u8Ads(rawText) : rawText;
+      final rewritten = _rewritePlaylistAndIndex(
+        cleaned,
+        uri,
+        playlistKey: remoteUrl,
+        activatePreheat: false,
+      );
+      final outBytes = Uint8List.fromList(utf8.encode(rewritten));
+      _putMeta(remoteUrl, outBytes, 'application/vnd.apple.mpegurl; charset=utf-8');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 断点续看或手动 Seek 时立刻通知代理目标时间点，0ms 抢占并发槽位预取目标分片窗口
   void hintSeekPosition(Duration position) {
     final sec = position.inMilliseconds / 1000.0;
@@ -694,7 +746,12 @@ class LocalHlsProxy {
     return 'http://127.0.0.1:$_port/p?u=$encoded';
   }
 
-  String _rewritePlaylistAndIndex(String playlist, Uri baseUri, {required String playlistKey}) {
+  String _rewritePlaylistAndIndex(
+    String playlist,
+    Uri baseUri, {
+    required String playlistKey,
+    bool activatePreheat = true,
+  }) {
     final sb = StringBuffer();
     final timeline = <_PlaylistSegmentEntry>[];
     final keyUrls = <String>{};
@@ -739,18 +796,22 @@ class LocalHlsProxy {
     }
 
     // 预热 AES-128 解密密钥，减少首帧解密往返延迟
-    for (final k in keyUrls.take(2)) {
-      _prefetchMetaKey(k);
+    if (activatePreheat) {
+      for (final k in keyUrls.take(2)) {
+        _prefetchMetaKey(k);
+      }
     }
 
-    // 缓存分片时间线索引并立即按断点位置（或首片）激活并发预取窗口
+    // 缓存分片时间线索引并按需立即激活并发预取窗口（探测备选线路时仅建索引不预取 TS）
     if (timeline.isNotEmpty) {
       _playlistTimelineCache.remove(playlistKey);
       _playlistTimelineCache[playlistKey] = timeline;
       while (_playlistTimelineCache.length > _maxMetaEntries) {
         _playlistTimelineCache.remove(_playlistTimelineCache.keys.first);
       }
-      _activateTimelineAndPreheat(timeline);
+      if (activatePreheat) {
+        _activateTimelineAndPreheat(timeline);
+      }
     }
 
     return sb.toString();

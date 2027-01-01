@@ -123,4 +123,24 @@ void main() {
     expect(guard.shouldIgnoreStreamPosition(const Duration(seconds: 60), nowMs: 3100), isFalse);
     expect(guard.pendingTarget, isNull);
   });
+
+  test('computeSuperResOutputSize scales 720p/1080p past 1.2x Anime4K threshold with even dimensions', () {
+    // 720p -> 1080p (1.5x > 1.2x)
+    final s720 = computeSuperResOutputSize(1280, 720, isMobile: true);
+    expect(s720, isNotNull);
+    expect(s720!.width, 1920);
+    expect(s720.height, 1080);
+
+    // 1080p -> 2560x1440 (1.333x > 1.2x，匹配 iPhone Retina 且不爆显存)
+    final s1080 = computeSuperResOutputSize(1920, 1080, isMobile: true);
+    expect(s1080, isNotNull);
+    expect(s1080!.width, 2560);
+    expect(s1080.height, 1440);
+    expect(s1080.width % 2, 0);
+    expect(s1080.height % 2, 0);
+
+    // 4K 源已达上限，无需再放大
+    expect(computeSuperResOutputSize(3840, 2160, isMobile: true), isNull);
+    expect(computeSuperResOutputSize(0, 1080, isMobile: false), isNull);
+  });
 }

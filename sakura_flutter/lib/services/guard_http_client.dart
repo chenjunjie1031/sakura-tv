@@ -21,13 +21,14 @@ class GuardHttpClient {
   static final GuardHttpClient instance = GuardHttpClient._();
 
   final HttpClient _client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15)
-    ..idleTimeout = const Duration(seconds: 45)
-    ..maxConnectionsPerHost = 12
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..idleTimeout = const Duration(seconds: 60)
+    ..maxConnectionsPerHost = 18
     ..autoUncompress = true
     ..badCertificateCallback = (cert, host, port) => true;
 
   final Map<String, String> _cookies = {};
+  final Map<String, Future<GuardResponse>> _inflightGets = {};
   String _solvedGuard = '';
   Future<void>? _solvingFuture;
 
@@ -39,10 +40,29 @@ class GuardHttpClient {
     String pathOrUrl, {
     String accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     String? referer,
-  }) async {
+  }) {
     final fullUrl = pathOrUrl.startsWith('http')
         ? pathOrUrl
         : '${SiteConstants.baseUrl}$pathOrUrl';
+    final dedupKey = '$fullUrl|$accept|${referer ?? ''}';
+    final existing = _inflightGets[dedupKey];
+    if (existing != null) return existing;
+
+    final future = _getImpl(fullUrl, accept: accept, referer: referer);
+    _inflightGets[dedupKey] = future;
+    future.whenComplete(() {
+      if (identical(_inflightGets[dedupKey], future)) {
+        _inflightGets.remove(dedupKey);
+      }
+    });
+    return future;
+  }
+
+  Future<GuardResponse> _getImpl(
+    String fullUrl, {
+    required String accept,
+    String? referer,
+  }) async {
     final uri = Uri.parse(fullUrl);
     final isSiteHost = uri.host.contains('yhdmtv.');
 
@@ -50,7 +70,7 @@ class GuardHttpClient {
       await _solvingFuture;
     }
 
-    var (res, setCookies) = await _rawGet(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
+    var (res, setCookies) = await _rawGetWithRetry(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
     if (!isSiteHost) return res;
 
     for (var attempt = 0; attempt < 3; attempt++) {
@@ -59,7 +79,7 @@ class GuardHttpClient {
         return res;
       }
       await _solveChallengeLocked(res.body, setCookies);
-      final next = await _rawGet(uri, isSiteHost: true, accept: accept, referer: referer);
+      final next = await _rawGetWithRetry(uri, isSiteHost: true, accept: accept, referer: referer);
       res = next.$1;
       setCookies = next.$2;
     }
@@ -68,6 +88,29 @@ class GuardHttpClient {
     }
     _mergeNormalCookies(setCookies);
     return res;
+  }
+
+  Future<(GuardResponse, Map<String, String>)> _rawGetWithRetry(
+    Uri uri, {
+    required bool isSiteHost,
+    required String accept,
+    String? referer,
+  }) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await _rawGet(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
+      } on SocketException {
+        if (attempt == 1) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      } on HttpException {
+        if (attempt == 1) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      } on HandshakeException {
+        if (attempt == 1) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+    }
+    return _rawGet(uri, isSiteHost: isSiteHost, accept: accept, referer: referer);
   }
 
   void _mergeNormalCookies(Map<String, String> setCookies) {

@@ -199,4 +199,24 @@ void main() {
     expect(hitCounts['/seg15.ts'], 1);
     expect(hitCounts['/seg16.ts'], 1);
   });
+
+  test('probeAndPreheatM3u8 caches playlist without wasting TS bandwidth until playback opens', () async {
+    final m3u8Url = 'http://127.0.0.1:$upstreamPort/playlist.m3u8';
+    final alive = await proxy.probeAndPreheatM3u8(m3u8Url);
+    expect(alive, isTrue);
+    expect(hitCounts['/playlist.m3u8'], 1);
+
+    // 探测阶段不应提前下载备选线路的 TS 分片，零流量浪费
+    await Future<void>.delayed(const Duration(milliseconds: 160));
+    expect(hitCounts['/seg0.ts'], isNull);
+
+    // 真正选定该线路开播时：m3u8 直接 0ms 命中缓存（上游依然仅 1 次请求），并立刻激活首片预取
+    final wrapped = await proxy.wrapUrl(m3u8Url);
+    await fetchText(wrapped);
+    expect(hitCounts['/playlist.m3u8'], 1);
+
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect(hitCounts['/seg0.ts'], 1);
+    expect(hitCounts['/seg1.ts'], 1);
+  });
 }

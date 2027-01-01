@@ -104,6 +104,31 @@ class VolumeMemoryState {
 /// 需临时卸载重负载着色器并切回常速时毫秒级热恢复。
 bool shouldSuspendHeavyShadersForRate(double rate) => rate >= 1.45;
 
+/// 计算 iOS / Windows 离屏纹理开启 Anime4K 时的超分输出尺寸：
+/// Anime4K_Upscale_CNN_x2_*.glsl 要求 OUTPUT.w / MAIN.w > 1.200 才会真正执行 2x 超分网络；
+/// 默认离屏纹理等于源分辨率导致比值为 1.0 被跳过，此处按平台安全上限放大至 >= 1.33x 并对齐偶数像素。
+({int width, int height})? computeSuperResOutputSize(
+  int srcWidth,
+  int srcHeight, {
+  required bool isMobile,
+}) {
+  if (srcWidth <= 0 || srcHeight <= 0) return null;
+  final maxLongEdge = isMobile ? 2560 : 2560;
+  final longEdge = srcWidth >= srcHeight ? srcWidth : srcHeight;
+  if (longEdge >= maxLongEdge) return null;
+
+  final desiredScale = longEdge <= 1280 ? 1.5 : (maxLongEdge / longEdge);
+  final clampedScale = desiredScale.clamp(1.0, 2.0);
+  // 必须超过 Anime4K //!WHEN 1.200 阈值，否则放大纹理只会多占显存而不触发超分
+  if (clampedScale <= 1.22) return null;
+
+  int alignEven(double v) => ((v / 2.0).round() * 2).clamp(2, maxLongEdge);
+  final outW = alignEven(srcWidth * clampedScale);
+  final outH = alignEven(srcHeight * clampedScale);
+  if (outW / srcWidth <= 1.21 || outH / srcHeight <= 1.21) return null;
+  return (width: outW, height: outH);
+}
+
 /// 跨端 Seek 回弹保护状态机：
 /// 解决刚发起 seek() 后，libmpv 异步仍在吐出跳转前的旧帧时间戳，导致进度条和续播基准被拉回原位。
 class SeekGuardState {

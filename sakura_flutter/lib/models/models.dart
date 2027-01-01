@@ -59,16 +59,19 @@ enum Anime4kMode {
     'Anime4K_Clamp_Highlights.glsl',
     'Anime4K_Restore_CNN_S.glsl',
     'Anime4K_Upscale_CNN_x2_S.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
   ]),
   hqA('高清重建', 'Anime4K Mode A (HQ) · 极致线条锐度', [
     'Anime4K_Clamp_Highlights.glsl',
     'Anime4K_Restore_CNN_M.glsl',
     'Anime4K_Upscale_CNN_x2_M.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
   ]),
   softB('柔和去噪', 'Anime4K Mode B (Soft) · 适合老番降噪', [
     'Anime4K_Clamp_Highlights.glsl',
     'Anime4K_Restore_CNN_Soft_M.glsl',
     'Anime4K_Upscale_CNN_x2_S.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
   ]);
 
   final String label;

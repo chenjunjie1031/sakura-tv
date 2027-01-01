@@ -92,6 +92,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
   String? _resumeBannerText;
   Timer? _resumeBannerTimer;
   Timer? _loadWatchdog;
+  Timer? _nextEpPrewarmTimer;
   int _lastHistoryRecordMs = 0;
   late final Future<void> _playerInitFuture;
 
@@ -207,11 +208,12 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
       await _videoController.platform.future.timeout(const Duration(seconds: 6));
     } catch (_) {}
 
-    if (!Platform.isIOS) {
+    if (!Platform.isIOS || _anime4kMode != Anime4kMode.off) {
       await Anime4kShaders.ensureExtracted();
     }
     await applyMpvEnhancements(
       _player,
+      videoController: _videoController,
       interpolationEnabled: _interpolationEnabled,
       interpolationMode: _interpolationMode,
       anime4kMode: _anime4kMode,
@@ -232,7 +234,11 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
 
     void markPlaybackReady() {
       _loadWatchdog?.cancel();
+      final wasReady = _currentFileReady;
       _currentFileReady = true;
+      if (!wasReady) {
+        _scheduleNextEpisodePrewarm();
+      }
       if (mounted && (_playStatusMsg.isNotEmpty || _playFailedBanner != null)) {
         setState(() {
           _playStatusMsg = '';
@@ -264,6 +270,21 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     _subs.add(_player.stream.videoParams.listen((vp) {
       if ((vp.dw ?? 0) > 0 && (vp.dh ?? 0) > 0 && mounted) {
         markPlaybackReady();
+        // NativeVideoController 收到新分辨率后会先将离屏纹理重置为源分辨率，
+        // 延迟 80ms 重新同步超分目标尺寸，确保 iOS / Windows 的 Anime4K 2x 网络切集后持续生效。
+        if (_anime4kMode != Anime4kMode.off) {
+          Future<void>.delayed(const Duration(milliseconds: 80), () {
+            if (!mounted) return;
+            unawaited(
+              syncSuperResTextureSize(
+                _player,
+                _videoController,
+                anime4kMode: _anime4kMode,
+                playbackRate: _player.state.rate,
+              ),
+            );
+          });
+        }
       }
     }));
 
@@ -313,6 +334,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
           _savePlayerPrefs();
           applyMpvEnhancements(
             _player,
+            videoController: _videoController,
             interpolationEnabled: false,
             interpolationMode: _interpolationMode,
             anime4kMode: Anime4kMode.off,
@@ -365,6 +387,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     unawaited(_userStore.flush());
     _loadWatchdog?.cancel();
     _resumeBannerTimer?.cancel();
+    _nextEpPrewarmTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
@@ -525,12 +548,26 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
     }
   }
 
-  Future<void> _loadEpisode(int epId, {bool isInitialLoad = false}) async {
+  void _scheduleNextEpisodePrewarm() {
+    _nextEpPrewarmTimer?.cancel();
+    final nextId = _nextEpisodeId;
+    if (nextId == null || nextId <= 0 || nextId == _currentEpisodeId) return;
+    _nextEpPrewarmTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted || !_currentFileReady) return;
+      final targetNext = _nextEpisodeId;
+      if (targetNext != null && targetNext > 0 && targetNext != _currentEpisodeId) {
+        _repo.prewarmEpisodeSources(widget.vodId, widget.categoryId, targetNext);
+      }
+    });
+  }
+
+  Future<void> _loadEpisode(int epId, {bool isInitialLoad = false, bool forceRefresh = false}) async {
     if (!isInitialLoad && _currentFileReady) {
       _persistWatchProgress(immediate: true);
     }
     final gen = ++_loadGen;
     _loadWatchdog?.cancel();
+    _nextEpPrewarmTimer?.cancel();
     Duration? resumeForEp;
     bool showBanner = false;
     if (isInitialLoad) {
@@ -551,7 +588,12 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
       _playStatusMsg = '正在解析播放源...';
     });
     try {
-      final resolved = await _repo.resolvePlaySources(widget.vodId, widget.categoryId, episodeId: epId);
+      final resolved = await _repo.resolvePlaySources(
+        widget.vodId,
+        widget.categoryId,
+        episodeId: epId,
+        forceRefresh: forceRefresh,
+      );
       if (!mounted || gen != _loadGen) return;
       setState(() {
         _playState = resolved;
@@ -758,7 +800,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
             final p = _playState;
             if (p != null) _playSourceAt(p, idx, preservePosition: true);
           },
-          onReload: () => _loadEpisode(_currentEpisodeId),
+          onReload: () => _loadEpisode(_currentEpisodeId, forceRefresh: true),
           onToggleFollow: _handleToggleFollow,
           onRestartFromBeginning: () {
             _resumeBannerTimer?.cancel();
@@ -779,6 +821,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
             _savePlayerPrefs();
             applyMpvEnhancements(
               _player,
+              videoController: _videoController,
               interpolationEnabled: enabled,
               interpolationMode: mode,
               anime4kMode: _anime4kMode,
@@ -790,6 +833,7 @@ class _PlayerDetailPageState extends State<PlayerDetailPage> with WidgetsBinding
             _savePlayerPrefs();
             applyMpvEnhancements(
               _player,
+              videoController: _videoController,
               interpolationEnabled: _interpolationEnabled,
               interpolationMode: _interpolationMode,
               anime4kMode: mode,

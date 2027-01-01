@@ -513,6 +513,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
           unawaited(
             applyMpvEnhancements(
               widget.player,
+              videoController: widget.videoController,
               interpolationEnabled: widget.interpolationEnabled,
               interpolationMode: widget.interpolationMode,
               anime4kMode: widget.anime4kMode,
@@ -706,6 +707,7 @@ class _BiliMediaKitPlayerState extends State<BiliMediaKitPlayer> with WidgetsBin
       unawaited(
         applyMpvEnhancements(
           widget.player,
+          videoController: widget.videoController,
           interpolationEnabled: widget.interpolationEnabled,
           interpolationMode: widget.interpolationMode,
           anime4kMode: widget.anime4kMode,
@@ -2652,17 +2654,53 @@ class _VerticalVolumePainter extends CustomPainter {
   bool shouldRepaint(covariant _VerticalVolumePainter old) => (old.value - value).abs() > 0.001;
 }
 
+/// 同步 iOS / Windows 离屏渲染纹理尺寸：
+/// media_kit_video 默认将离屏 FBO 死锁在视频原始分辨率（OUTPUT == MAIN），会导致 Anime4K_Upscale_CNN_x2
+/// 的 `//!WHEN OUTPUT.w MAIN.w / 1.200 >` 条件为假而被 libmpv 直接跳过；
+/// 开启超分时动态放大离屏纹理（如 720p -> 1080p、1080p -> 1440p），关闭或高倍速暂避时自动归还原生尺寸。
+Future<void> syncSuperResTextureSize(
+  Player player,
+  VideoController? videoController, {
+  required Anime4kMode anime4kMode,
+  double playbackRate = 1.0,
+}) async {
+  if (videoController == null) return;
+  if (!(Platform.isIOS || Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
+    return;
+  }
+  final effectiveAnime4k = shouldSuspendHeavyShadersForRate(playbackRate) ? Anime4kMode.off : anime4kMode;
+  try {
+    if (effectiveAnime4k == Anime4kMode.off) {
+      await videoController.setSize(width: null, height: null);
+      return;
+    }
+    final vp = player.state.videoParams;
+    final rawW = vp.dw ?? vp.w ?? 0;
+    final rawH = vp.dh ?? vp.h ?? 0;
+    if (rawW <= 0 || rawH <= 0) return;
+    final rot = vp.rotate ?? 0;
+    final srcW = (rot == 90 || rot == 270) ? rawH : rawW;
+    final srcH = (rot == 90 || rot == 270) ? rawW : rawH;
+    final target = computeSuperResOutputSize(srcW, srcH, isMobile: Platform.isIOS);
+    if (target == null) {
+      await videoController.setSize(width: null, height: null);
+      return;
+    }
+    await videoController.setSize(width: target.width, height: target.height);
+  } catch (_) {}
+}
+
 /// 辅助函数：将硬解、秒播缓存、秒跳 Seek、三端安全 60 帧插帧与 Anime4K 着色器写入 libmpv
 ///
 /// 关键平台差异：
 /// - iOS: media_kit_libs_ios_video 使用精简 libmpv + OpenGL ES 3.0 (TextureHW.swift)，
-///   必须保留原生 hwdec=auto (VideoToolbox)、严守 video-sync=audio 且不下发 lavfi 滤镜，
-///   默认关闭桌面级 Anime4K CNN GLSL，避免 OpenGL ES 着色器编译报错或误触发 cplayer error 断流。
-/// - Windows: 使用 vo=libmpv 离屏渲染，严守 video-sync=audio（防止高刷屏 2x 加速），
-///   60 帧插帧走内置 FFmpeg SIMD 滤镜 lavfi=[framerate=fps=60]。
+///   保留原生 hwdec=auto (VideoToolbox)、严守 video-sync=audio 且不下发 lavfi 滤镜；
+///   开启 Anime4K 时通过 VideoController.setSize 动态提高离屏 FBO 分辨率以真正激活 2x CNN 超分网络。
+/// - Windows: 使用 vo=libmpv 离屏渲染，严守 video-sync=audio + 动态超分 FBO 尺寸。
 /// - Android: 使用原生 SurfaceView (vo=gpu)，60 帧插帧走 video-sync=display-vdrop（不改变音频速度）+ GPU interpolation。
 Future<void> applyMpvEnhancements(
   Player player, {
+  VideoController? videoController,
   required bool interpolationEnabled,
   required InterpolationMode interpolationMode,
   required Anime4kMode anime4kMode,
@@ -2706,10 +2744,14 @@ Future<void> applyMpvEnhancements(
     await safeSet('vf', '');
     if (effectiveAnime4k == Anime4kMode.off) {
       await safeSet('glsl-shaders', '');
+      await syncSuperResTextureSize(player, videoController, anime4kMode: Anime4kMode.off, playbackRate: playbackRate);
     } else {
       await safeSet('fbo-format', 'rgba16hf');
+      await safeSet('cscale', 'bilinear');
+      await safeSet('dscale', 'mitchell');
       final chain = await Anime4kShaders.buildShaderChain(effectiveAnime4k);
       await safeSet('glsl-shaders', chain);
+      await syncSuperResTextureSize(player, videoController, anime4kMode: effectiveAnime4k, playbackRate: playbackRate);
     }
     return;
   }
@@ -2759,11 +2801,15 @@ Future<void> applyMpvEnhancements(
 
   if (effectiveAnime4k == Anime4kMode.off) {
     await safeSet('glsl-shaders', '');
+    await syncSuperResTextureSize(player, videoController, anime4kMode: Anime4kMode.off, playbackRate: playbackRate);
   } else {
     if (Platform.isAndroid) {
       await safeSet('fbo-format', 'rgba16hf');
     }
+    await safeSet('cscale', 'bilinear');
+    await safeSet('dscale', 'mitchell');
     final chain = await Anime4kShaders.buildShaderChain(effectiveAnime4k);
     await safeSet('glsl-shaders', chain);
+    await syncSuperResTextureSize(player, videoController, anime4kMode: effectiveAnime4k, playbackRate: playbackRate);
   }
 }

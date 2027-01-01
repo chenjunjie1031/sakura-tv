@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:window_manager/window_manager.dart';
+import 'models/models.dart';
 import 'pages/main_pages.dart';
 import 'services/anime4k_shaders.dart';
 import 'services/desktop_window_bridge.dart';
@@ -47,15 +48,13 @@ Future<void> main() async {
   }
 
   MediaKit.ensureInitialized();
-  try {
-    await LocalHlsProxy.instance.ensureStarted();
-  } catch (_) {}
-  try {
-    await UserLibraryStore.instance.init();
-  } catch (_) {}
-  // 后台静默预解压 Anime4K GLSL 着色器（仅非 iOS 平台默认启用）
-  if (!Platform.isIOS) {
-    Anime4kShaders.ensureExtracted();
+  await Future.wait([
+    LocalHlsProxy.instance.ensureStarted().then<void>((_) {}).catchError((_) {}),
+    UserLibraryStore.instance.init().catchError((_) {}),
+  ]);
+  // 后台静默预解压 Anime4K GLSL 着色器（仅在非 iOS 或用户已开启超分时预热）
+  if (!Platform.isIOS || UserLibraryStore.instance.playerPrefs.anime4kMode != Anime4kMode.off) {
+    unawaited(Anime4kShaders.ensureExtracted().catchError((_) => Directory.systemTemp));
   }
 
   if (Platform.isWindows) {

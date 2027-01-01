@@ -1,12 +1,13 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:isolate';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import '../models/models.dart';
 import 'guard_http_client.dart';
 import 'iyk_runtime.dart';
+import 'local_hls_proxy.dart';
 
 class _CacheEntry<T> {
   final T data;
@@ -22,16 +23,20 @@ class YhdmtvRepository {
   final _http = GuardHttpClient.instance;
   String _cachedTicket = '';
   int _cachedTicketAt = 0;
+  Future<String>? _ticketInFlight;
   IykRuntime? _cachedIyk;
   bool _guardWarmed = false;
 
   static const int _maxDetailCacheEntries = 48;
   static const int _maxTopicCacheEntries = 24;
   static const int _maxNewsCacheEntries = 24;
+  static const int _maxPlaySourcesCacheEntries = 24;
 
   final LinkedHashMap<String, _CacheEntry<AnimeDetail>> _detailCache = LinkedHashMap();
   final LinkedHashMap<String, _CacheEntry<TopicDetail>> _topicCache = LinkedHashMap();
   final LinkedHashMap<int, _CacheEntry<NewsDetail>> _newsCache = LinkedHashMap();
+  final LinkedHashMap<String, _CacheEntry<ResolvedEpisodePlay>> _playSourcesCache = LinkedHashMap();
+  final Map<String, Future<ResolvedEpisodePlay>> _playSourcesInFlight = {};
 
   void _putBounded<K, V>(LinkedHashMap<K, _CacheEntry<V>> map, K key, V value, int at, int maxEntries) {
     map.remove(key);
@@ -46,6 +51,7 @@ class YhdmtvRepository {
     _detailCache.clear();
     _topicCache.clear();
     _newsCache.clear();
+    _playSourcesCache.clear();
   }
 
   static String absUrl(String? raw) {
@@ -372,18 +378,30 @@ class YhdmtvRepository {
     );
   }
 
-  // 6 & 7 & 8. 播放票据 + 过滤蜜罐 + 并发解析 + 并发 2.5s 活源排序
-  Future<String> _fetchPlayTicket({bool forceRefresh = false}) async {
+  // 6 & 7 & 8. 播放票据（单飞锁） + 过滤蜜罐 + 并发解析 + 竞速活源预热排序
+  Future<String> _fetchPlayTicket({bool forceRefresh = false}) {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!forceRefresh && _cachedTicket.isNotEmpty && (now - _cachedTicketAt) < 480000) {
-      return _cachedTicket;
+      return Future.value(_cachedTicket);
     }
-    final res = await _http.get('/openapi/playline/0', accept: 'application/json');
-    if (res.statusCode != 200) throw Exception('获取播放票据失败: HTTP ${res.statusCode}');
-    final obj = jsonDecode(res.body) as Map<String, dynamic>;
-    _cachedTicket = obj['t']?.toString() ?? '';
-    _cachedTicketAt = now;
-    return _cachedTicket;
+    if (!forceRefresh && _ticketInFlight != null) {
+      return _ticketInFlight!;
+    }
+    final future = () async {
+      final res = await _http.get('/openapi/playline/0', accept: 'application/json');
+      if (res.statusCode != 200) throw Exception('获取播放票据失败: HTTP ${res.statusCode}');
+      final obj = jsonDecode(res.body) as Map<String, dynamic>;
+      _cachedTicket = obj['t']?.toString() ?? '';
+      _cachedTicketAt = DateTime.now().millisecondsSinceEpoch;
+      return _cachedTicket;
+    }();
+    _ticketInFlight = future;
+    future.whenComplete(() {
+      if (identical(_ticketInFlight, future)) {
+        _ticketInFlight = null;
+      }
+    });
+    return future;
   }
 
   Future<PlayStreamSource?> _resolveSinglePlayline(
@@ -445,36 +463,142 @@ class YhdmtvRepository {
     );
   }
 
-  Future<bool> _probeM3u8Alive(String url) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(milliseconds: 2500)
-      ..badCertificateCallback = (cert, host, port) => true;
-    try {
-      final req = await client.getUrl(Uri.parse(url));
-      req.headers.set(HttpHeaders.userAgentHeader, SiteConstants.userAgent);
-      req.headers.removeAll(HttpHeaders.refererHeader);
-      final resp = await req.close().timeout(const Duration(milliseconds: 2500));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        await resp.drain<void>();
-        return false;
+  /// 竞速探测所有候选线路：
+  /// 复用 LocalHlsProxy 持久连接池顺手预热 m3u8；首条活源返回后最多等 220ms 宽限窗口即刻出结果，
+  /// 彻底告别被死源/慢源 2.5s 超时拖慢起播。
+  Future<List<PlayStreamSource>> _prioritizePlaySourcesFast(List<PlayStreamSource> resolved) async {
+    if (resolved.length <= 1) {
+      if (resolved.length == 1) {
+        unawaited(LocalHlsProxy.instance.probeAndPreheatM3u8(resolved.first.url));
       }
-      final chunks = <int>[];
-      await for (final c in resp.timeout(const Duration(milliseconds: 2500))) {
-        chunks.addAll(c);
-        if (chunks.length >= 256) break;
-      }
-      final head = utf8.decode(chunks, allowMalformed: true);
-      return head.contains('#EXTM3U') || !url.toLowerCase().contains('.m3u8');
-    } catch (_) {
-      return false;
-    } finally {
-      client.close(force: true);
+      return resolved;
     }
+
+    final scores = List<({bool done, bool alive, int cost})>.filled(
+      resolved.length,
+      (done: false, alive: false, cost: 10000),
+    );
+    var completedCount = 0;
+    var finished = false;
+    Timer? graceTimer;
+    final doneCompleter = Completer<List<PlayStreamSource>>();
+
+    void finishNow() {
+      if (finished) return;
+      finished = true;
+      graceTimer?.cancel();
+      final indexed = List.generate(resolved.length, (i) => i);
+      indexed.sort((a, b) {
+        final sa = scores[a];
+        final sb = scores[b];
+        if (sa.alive != sb.alive) return sa.alive ? -1 : 1;
+        if (sa.done != sb.done) return sa.done ? -1 : 1;
+        return sa.cost.compareTo(sb.cost);
+      });
+      doneCompleter.complete([for (final i in indexed) resolved[i]]);
+    }
+
+    for (var i = 0; i < resolved.length; i++) {
+      final idx = i;
+      final item = resolved[idx];
+      final sw = Stopwatch()..start();
+      unawaited(
+        LocalHlsProxy.instance
+            .probeAndPreheatM3u8(item.url, timeout: const Duration(milliseconds: 1800))
+            .then((alive) {
+          sw.stop();
+          scores[idx] = (
+            done: true,
+            alive: alive,
+            cost: alive ? sw.elapsedMilliseconds : (10000 + idx),
+          );
+          completedCount++;
+          if (completedCount >= resolved.length) {
+            finishNow();
+          } else if (alive && graceTimer == null && !finished) {
+            // 第一条可用源已就绪并预热 m3u8，仅再给其他并发线路 220ms 竞速宽限即刻开播
+            graceTimer = Timer(const Duration(milliseconds: 220), finishNow);
+          }
+        }).catchError((_) {
+          completedCount++;
+          if (completedCount >= resolved.length) finishNow();
+        }),
+      );
+    }
+
+    return doneCompleter.future.timeout(
+      const Duration(milliseconds: 2000),
+      onTimeout: () {
+        if (!finished) finishNow();
+        return doneCompleter.future;
+      },
+    );
   }
 
-  Future<ResolvedEpisodePlay> resolvePlaySources(int vodId, int categoryId, {int episodeId = 0}) async {
+  /// 后台静默预解析下一集播放源并预热其 m3u8，点击「下一集」或连播实现 0ms 秒切
+  void prewarmEpisodeSources(int vodId, int categoryId, int episodeId) {
+    if (vodId <= 0 || episodeId <= 0) return;
+    final key = '${vodId}_${categoryId}_$episodeId';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cached = _playSourcesCache[key];
+    if (cached != null && now - cached.at < 3 * 60 * 1000) return;
+    if (_playSourcesInFlight.containsKey(key)) return;
+    unawaited(resolvePlaySources(vodId, categoryId, episodeId: episodeId).catchError((_) => ResolvedEpisodePlay(
+          vodId: vodId,
+          categoryId: categoryId,
+          episodeId: episodeId,
+          episodeName: '',
+          nextEpisodeId: null,
+          skippedHoneypots: 0,
+          sources: const [],
+        )));
+  }
+
+  Future<ResolvedEpisodePlay> resolvePlaySources(
+    int vodId,
+    int categoryId, {
+    int episodeId = 0,
+    bool forceRefresh = false,
+  }) {
+    final key = '${vodId}_${categoryId}_$episodeId';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!forceRefresh && episodeId > 0) {
+      final cached = _playSourcesCache[key];
+      if (cached != null && now - cached.at < 3 * 60 * 1000 && cached.data.sources.isNotEmpty) {
+        return Future.value(cached.data);
+      }
+    }
+    if (!forceRefresh) {
+      final inflight = _playSourcesInFlight[key];
+      if (inflight != null) return inflight;
+    }
+
+    final future = _resolvePlaySourcesImpl(vodId, categoryId, episodeId: episodeId).then((res) {
+      if (res.sources.isNotEmpty) {
+        final resolvedKey = '${vodId}_${categoryId}_${res.episodeId}';
+        final at = DateTime.now().millisecondsSinceEpoch;
+        _putBounded(_playSourcesCache, resolvedKey, res, at, _maxPlaySourcesCacheEntries);
+        if (episodeId > 0 && resolvedKey != key) {
+          _putBounded(_playSourcesCache, key, res, at, _maxPlaySourcesCacheEntries);
+        }
+      }
+      return res;
+    });
+    _playSourcesInFlight[key] = future;
+    future.whenComplete(() {
+      if (identical(_playSourcesInFlight[key], future)) {
+        _playSourcesInFlight.remove(key);
+      }
+    });
+    return future;
+  }
+
+  Future<ResolvedEpisodePlay> _resolvePlaySourcesImpl(int vodId, int categoryId, {int episodeId = 0}) async {
     final refererPath = '/p/$vodId/$categoryId/$episodeId';
     Map<String, dynamic>? playerJson;
+
+    // 并发预拉取播放票据，不与播放页 HTML/JSON 请求串行等待，直接省 1 个 RTT
+    final ticketFuture = _fetchPlayTicket(forceRefresh: false).catchError((_) => '');
 
     // 若已有当日 __iyk 且指定集数，优先走轻量 ?iy_episode=1 原生 JSON 切集接口
     if (episodeId != 0 && _cachedIyk != null) {
@@ -504,9 +628,7 @@ class YhdmtvRepository {
     final xAny = playerJson['x'];
     final rawSources = (playerJson['sources'] as List<dynamic>? ?? []);
 
-    try {
-      await _fetchPlayTicket(forceRefresh: false);
-    } catch (_) {}
+    await ticketFuture;
 
     final validSources = <Map<String, dynamic>>[];
     var skipped = 0;
@@ -526,24 +648,7 @@ class YhdmtvRepository {
         .whereType<PlayStreamSource>()
         .toList();
 
-    // 并发 2.5s 活源预探测排序，把最快 200 可播源排到第一位
-    List<PlayStreamSource> prioritized = resolved;
-    if (resolved.length > 1) {
-      final probed = await Future.wait(
-        List.generate(resolved.length, (idx) async {
-          final item = resolved[idx];
-          final sw = Stopwatch()..start();
-          final alive = await _probeM3u8Alive(item.url);
-          sw.stop();
-          return (item: item, alive: alive, cost: alive ? sw.elapsedMilliseconds : (10000 + idx));
-        }),
-      );
-      probed.sort((a, b) {
-        if (a.alive != b.alive) return a.alive ? -1 : 1;
-        return a.cost.compareTo(b.cost);
-      });
-      prioritized = probed.map((e) => e.item).toList();
-    }
+    final prioritized = await _prioritizePlaySourcesFast(resolved);
 
     final nextRaw = (playerJson['next'] as num?)?.toInt() ?? 0;
     return ResolvedEpisodePlay(
